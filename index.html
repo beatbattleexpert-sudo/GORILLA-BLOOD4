@@ -1,0 +1,1025 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Monkey Mayhem VR</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#111;font-family:system-ui,sans-serif;color:#fff}
+canvas{width:100%;height:100%;display:block;touch-action:none}
+#ui{position:fixed;left:8px;top:8px;right:8px;font-size:13px;pointer-events:none;text-shadow:0 1px 2px #000}
+button{pointer-events:auto;font-size:14px;padding:8px 10px;margin-bottom:6px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui"><button id="vr">Enter VR</button> <button id="wp">Weapon: knife</button> <button id="sp">+1 dummy</button> <button id="five">Spawn 5</button> <button id="rs">Reset</button> <button id="cl">Clean up</button> <button id="map">Go to city</button> <button id="tl">Twist L</button> <button id="tr">Twist R</button>
+<div id="info">Preview: drag on a dummy to cut. Chin up past the mouth takes the mouth off. A long drag up the body or across it cuts it in half. Cut at any angle, then cut the pieces again. Weapon "hand": quick tap is a medium punch, hold then lift is a hard one, drag to grab or throw, two thumbs to pull apart.</div></div>
+<script>
+'use strict';
+// ---------- math ----------
+const add=(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]], sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+const mul=(a,s)=>[a[0]*s,a[1]*s,a[2]*s], dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const len=a=>Math.hypot(a[0],a[1],a[2]), norm=a=>mul(a,1/(len(a)||1)), dist=(a,b)=>len(sub(a,b));
+const qmul=(a,b)=>[a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1], a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],
+ a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3], a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]];
+const qconj=q=>[-q[0],-q[1],-q[2],q[3]];
+const axisQ=(x,y,z,a)=>{const s=Math.sin(a/2);return[x*s,y*s,z*s,Math.cos(a/2)]};
+const qrot=(q,v)=>{const t=mul(cross(q,v),2);return add(add(v,mul(t,q[3])),cross(q,t))};
+const rotAround=(v,n,a)=>qrot(axisQ(n[0],n[1],n[2],a),v);
+function compose(p,q,s){const[x,y,z,w]=q,[a,b,c]=s;return[
+ (1-2*(y*y+z*z))*a,2*(x*y+z*w)*a,2*(x*z-y*w)*a,0, 2*(x*y-z*w)*b,(1-2*(x*x+z*z))*b,2*(y*z+x*w)*b,0,
+ 2*(x*z+y*w)*c,2*(y*z-x*w)*c,(1-2*(x*x+y*y))*c,0, p[0],p[1],p[2],1]}
+function mm(a,b){const o=new Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s}return o}
+function inv(m){const[a,b,c,,d,e,f,,g,h,i,,x,y,z]=m;
+ const A=e*i-f*h,B=f*g-d*i,C=d*h-e*g,D=1/(a*A+b*B+c*C);
+ const o=[A*D,(c*h-b*i)*D,(b*f-c*e)*D,0, B*D,(a*i-c*g)*D,(c*d-a*f)*D,0, C*D,(b*g-a*h)*D,(a*e-b*d)*D,0, 0,0,0,1];
+ for(let r=0;r<3;r++)o[12+r]=-(o[r]*x+o[4+r]*y+o[8+r]*z);return o}
+const xp=(m,p)=>[m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12],m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13],m[2]*p[0]+m[6]*p[1]+m[10]*p[2]+m[14]];
+const xd=(m,p)=>[m[0]*p[0]+m[4]*p[1]+m[8]*p[2],m[1]*p[0]+m[5]*p[1]+m[9]*p[2],m[2]*p[0]+m[6]*p[1]+m[10]*p[2]];
+
+// ---------- WebGL ----------
+const cv=document.getElementById('c');
+const gl=cv.getContext('webgl2',{antialias:true,xrCompatible:true});
+function shader(t,src){const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);
+ if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw gl.getShaderInfoLog(s);return s}
+const prog=gl.createProgram();
+gl.attachShader(prog,shader(gl.VERTEX_SHADER,`#version 300 es
+layout(location=0) in vec3 p; layout(location=1) in vec3 n;
+layout(location=2) in vec3 iP; layout(location=3) in vec3 iS; layout(location=4) in vec3 iC; uniform highp float inst; out vec3 vC;
+layout(location=5) in vec4 aC; out vec4 vA; out vec3 R; uniform highp vec4 br[16],bk[16]; uniform highp int nb; uniform highp float vcol; uniform mat4 VP,M,M2,RM; uniform vec4 bend; uniform highp float skin2; out vec3 N; out vec3 W; out vec2 uv;
+void main(){ vA=aC; R=(RM*vec4(p,1)).xyz; if(inst>.5){vC=iC;N=n/iS;W=p*iS+iP;uv=vec2(0);gl_Position=VP*vec4(W,1);return;} vC=vec3(0);
+ mat4 Me=M; if(skin2>.5){float k=smoothstep(-.05,.05,dot(R,bend.xyz)-bend.w); Me=M*(1.-k)+M2*k;}
+ vec3 q0=p; if(vcol>.5&&vcol<1.5) for(int i=0;i<nb;i++){float d=length(R-br[i].xyz)/br[i].w; q0+=n*bk[i].y*max(0.,1.-d*d);}
+ N=transpose(inverse(mat3(Me)))*n; uv=vec2(p.x+.5,.5-p.y); vec4 w=Me*vec4(q0,1); W=w.xyz; gl_Position=VP*w;}`));
+gl.attachShader(prog,shader(gl.FRAGMENT_SHADER,`#version 300 es
+precision mediump float; in vec3 N; in vec3 W; in vec2 uv; uniform vec4 clips[8]; uniform vec4 ga[16],gb[16],gn[16]; uniform int ng; uniform float flesh; uniform highp float inst; in vec3 vC; uniform vec3 col; uniform highp float vcol; uniform highp vec4 br[16],bk[16]; uniform highp int nb; uniform vec2 redv; in vec4 vA; in vec3 R; uniform float useTex; uniform sampler2D tex; out vec4 o;
+float hash(vec3 q){return fract(sin(dot(q,vec3(12.9,78.2,37.7)))*43758.5);}
+float noise(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);
+ return mix(mix(mix(hash(i),hash(i+vec3(1,0,0)),f.x),mix(hash(i+vec3(0,1,0)),hash(i+vec3(1,1,0)),f.x),f.y),
+            mix(mix(hash(i+vec3(0,0,1)),hash(i+vec3(1,0,1)),f.x),mix(hash(i+vec3(0,1,1)),hash(i+vec3(1,1,1)),f.x),f.y),f.z);}
+void main(){ for(int i=0;i<8;i++) if(dot(clips[i].xyz,R)+clips[i].w<0.) discard;
+ if(flesh>.5) for(int i=0;i<ng;i++){vec3 q=R-ga[i].xyz, b=gb[i].xyz-ga[i].xyz; float h=clamp(dot(q,b)/max(dot(b,b),1e-6),0.,1.); vec3 d=q-b*h;
+   d-=gn[i].xyz*clamp(dot(d,gn[i].xyz),-.025,.04); if(length(d)<mix(ga[i].w,gb[i].w,h)*(.75+.5*noise(R*95.))) discard;}
+ if(flesh>.5&&!gl_FrontFacing){o=vec4(vec3(.42,.015,.035)*(.6+.8*noise(W*70.)),1);return;}
+ if(useTex>.5){o=texture(tex,uv);return;}
+ vec3 c=inst>.5?vC:col, n=normalize(N);
+ if(vcol>2.5){ float u=R.x*redv.y+(noise(R*5.)-.5)*.55+(noise(R*13.)-.5)*.2;
+   float red=redv.x>0.?smoothstep(-.08,.08,u-(1.-2.*redv.x)):0.;
+   c=mix(c,vec3(.6,.015,.03)*(.7+.6*noise(R*9.)),red);
+   float vein=1.-smoothstep(.0,.045,abs(noise(R*vec3(4.,11.,4.))-.5)); c=mix(c,vec3(.7,.05,.07),vein*min(1.,redv.x*2.)); }
+ else if(vcol>1.5){ c=(vcol<1.9?col:vA.rgb)*(.78+.3*noise(R*55.)+.14*noise(R*170.)); float vein=1.-smoothstep(.0,.025,abs(noise(R*48.)-.5)); c=mix(c,c*vec3(.6,.3,.45),vein*.45); }
+ else if(vcol>.5){ float g=noise(R*vec3(240.,60.,240.))*.65+noise(R*vec3(34.,18.,34.))*.35;
+  c=mix(vA.rgb*(.94+.12*noise(R*90.)),col*(.6+.8*g),vA.a); c*=.78+.22*smoothstep(0.,.3,R.y);
+  for(int i=0;i<nb;i++){ float d=length(R-br[i].xyz)/br[i].w+(noise(R*48.)-.5)*.5+(noise(R*140.)-.5)*.18; if(d>=1.) continue;
+   float age=bk[i].z; vec3 core=mix(vec3(.46,.05,.08),vec3(.12,.03,.17),age), mid=mix(vec3(.62,.16,.15),vec3(.3,.07,.25),age), rim=mix(vec3(.68,.29,.22),vec3(.5,.43,.17),age);
+   vec3 bc=mix(core,mid,smoothstep(.05,.55,d)); bc=mix(bc,rim,smoothstep(.62,.95,d)*.7); bc*=.9+.2*noise(R*105.);
+   bc=mix(bc,vec3(.33,0.,.04),smoothstep(.66,.84,noise(R*230.))*(1.-smoothstep(.2,.7,d))*.55);
+   c=mix(c,bc,bk[i].x*.86*(1.-smoothstep(.3,1.,d))*(1.-.2*vA.a)); } }
+ float sun=max(dot(n,normalize(vec3(.4,1,.6))),0.), sky=.5+.5*n.y;
+ vec3 lit=c*(.3+.22*sky+.62*sun);
+ if(vcol>.5&&vcol<1.5){ vec3 b=vec3(.55,.62,.8)*pow(1.-abs(n.z),3.)*(.12+.1*vA.a); lit+=b*sky; }
+ if(vcol<.5&&c.r>.2&&c.g<.13&&c.b<.13){ lit*=.75+.45*noise(W*75.); vec3 H=normalize(vec3(.25,.75,.65)); lit+=vec3(.3,.015,.02)*pow(max(dot(n,H),0.),30.); }
+ if(vcol>1.5){ vec3 H=normalize(vec3(.25,.75,.65)); lit+=vec3(.35,.22,.22)*pow(max(dot(n,H),0.),34.)*(vcol>2.5?.5:1.); }
+ o=vec4(lit,1);}`));
+gl.linkProgram(prog);gl.useProgram(prog);
+const U={};for(const n of['VP','M','col','useTex','clips','ga','gb','gn','ng','M2','RM','bend','skin2','flesh','inst','vcol','br','bk','nb','redv'])U[n]=gl.getUniformLocation(prog,n);
+function makeMesh(pos,nor,dynamic){const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+ const bufs=[pos,nor].map((d,i)=>{const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(d),dynamic?gl.DYNAMIC_DRAW:gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,3,gl.FLOAT,false,0,0);return b});
+ return{vao,bufs,count:pos.length/3}}
+function sphereGeo(seg,ring){const P=[],v=(i,j)=>{const a=i/seg*Math.PI*2,b=j/ring*Math.PI;return[Math.sin(b)*Math.cos(a),Math.cos(b),Math.sin(b)*Math.sin(a)]};
+ for(let i=0;i<seg;i++)for(let j=0;j<ring;j++)for(const[x,y]of[[0,0],[1,0],[1,1],[0,0],[1,1],[0,1]])P.push(...v(i+x,j+y));return makeMesh(P,P)}
+function boxGeo(){const P=[],N=[];for(let a=0;a<3;a++)for(const s of[-1,1]){const n=[0,0,0];n[a]=s;
+ for(const[u,v]of[[-1,-1],[1,-1],[1,1],[-1,-1],[1,1],[-1,1]]){const p=[0,0,0];p[a]=s*.5;p[(a+1)%3]=u*.5;p[(a+2)%3]=v*.5;P.push(...p);N.push(...n)}}return makeMesh(P,N)}
+const SPH=sphereGeo(20,14),LOW=sphereGeo(8,6),BOX=boxGeo();
+const QUAD=makeMesh([-.5,-.5,0,.5,-.5,0,.5,.5,0,-.5,-.5,0,.5,.5,0,-.5,.5,0],Array(6).fill([0,0,1]).flat());
+const RIB=makeMesh([0,0,0],[0,1,0],true);
+const INST=(()=>{const m=sphereGeo(7,5),b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+ for(let i=0;i<3;i++){gl.enableVertexAttribArray(2+i);gl.vertexAttribPointer(2+i,3,gl.FLOAT,false,36,i*12);gl.vertexAttribDivisor(2+i,1)}
+ m.ib=b;return m})();
+function drawMany(a){if(!a.length)return;gl.bindVertexArray(INST.vao);gl.bindBuffer(gl.ARRAY_BUFFER,INST.ib);
+ gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(a),gl.DYNAMIC_DRAW);gl.uniform1f(U.inst,1);gl.drawArraysInstanced(gl.TRIANGLES,0,INST.count,a.length/9);gl.uniform1f(U.inst,0)}
+const I=compose([0,0,0],[0,0,0,1],[1,1,1]);
+function draw(mesh,M,col,RM=I){gl.bindVertexArray(mesh.vao);gl.uniformMatrix4fv(U.M,false,M);gl.uniformMatrix4fv(U.RM,false,RM);gl.uniform3fv(U.col,col);gl.drawArrays(gl.TRIANGLES,0,mesh.count)}
+const NQ=[0,0,0,1];
+const box=(p,s,col,q=NQ)=>draw(BOX,compose(p,q,s),col);
+const ball=(p,s,col,q=NQ,mesh=SPH)=>draw(mesh,compose(p,q,s),col);
+
+// ---------- sign ----------
+const sign=document.createElement('canvas');sign.width=1024;sign.height=512;
+{const g=sign.getContext('2d');g.fillStyle='#1b1b1b';g.fillRect(0,0,1024,512);g.fillStyle='#ffcf33';g.font='bold 58px sans-serif';
+ g.fillText('MOVEMENT: USE YOUR HANDS',40,80);g.fillStyle='#fff';g.font='36px sans-serif';
+ ['Gorilla Tag style: push off floor, walls, blocks. One hand works.','','A / X: switch weapon      B / Y: spawn monkey','Trigger: shoot / laser   Grip (empty hand): grab and pull',
+  'Stick left/right: turn   Stick up: place block   Stick down: reset','','Stab, drag, twist to curve. Slice at any angle, limbs too.','Punch with an empty hand. Pull with two hands to tear.'].forEach((t,i)=>g.fillText(t,40,150+i*44))}
+
+const board=document.createElement('canvas');board.width=board.height=512;const boardTex=gl.createTexture();
+function drawBoard(){const g=board.getContext('2d');g.fillStyle='#10261a';g.fillRect(0,0,512,512);g.fillStyle='#ffcf33';g.font='bold 48px sans-serif';g.fillText('LAB ORDERS',30,70);
+ g.font='32px sans-serif';ORDERS.forEach(([k,t],i)=>{g.fillStyle=done.has(k)?'#6f6':'#fff';g.fillText((done.has(k)?'[x] ':'[  ] ')+t,30,135+i*48)});
+ g.fillStyle=unlocked()?'#6f6':'#f88';g.fillText(unlocked()?'CHAINSAW UNLOCKED!':'Finish 3 to unlock chainsaw',30,460);
+ gl.bindTexture(gl.TEXTURE_2D,boardTex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,board);gl.generateMipmap(gl.TEXTURE_2D)}
+const signTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,signTex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,sign);gl.generateMipmap(gl.TEXTURE_2D);
+// ---------- tunnel signs and speech bubbles ----------
+function textTex(text,bg,fg){const c=document.createElement('canvas');c.width=512;c.height=128;const g=c.getContext('2d');
+ g.fillStyle=bg;g.fillRect(0,0,512,128);g.strokeStyle=fg;g.lineWidth=8;g.strokeRect(4,4,504,120);g.fillStyle=fg;g.textAlign='center';g.textBaseline='middle';
+ let px=88;do{g.font='bold '+px+'px sans-serif';px-=4}while(g.measureText(text).width>470);g.fillText(text,256,68);
+ const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,c);gl.generateMipmap(gl.TEXTURE_2D);return t}
+const cleanSign=textTex('CLEAN UP','#a01510','#fff'),citySign=textTex('CITY','#123a7a','#fff'),boxSign=textTex('SANDBOX','#3a5a12','#fff');
+const LINES={
+ punch:['Ow! What the hell?!','Quit it, asshole!','Damn, that hurt!','Oh shit, my face!','Back off, dumbass!','Hit me again, jackass!'],
+ cut:['HOLY SHIT!!','You sick bastard!','What the hell, man?!','Oh crap oh crap!','Son of a...!','That was MY arm, asshole!'],
+ idle:['Nice damn day.','The hell you looking at?','This city smells like ass.','Where is my damn banana?','Legs? Never heard of them.']};
+const bubbles={};for(const k in LINES)bubbles[k]=LINES[k].map(t=>textTex(t,'#fff','#111'));
+let viewer=[0,1,0];
+function say(m,kind){if(!m||m.organ||(m.say&&m.say.t>.6))return;const i=Math.random()*LINES[kind].length|0;m.say={kind,i,t:1.8};
+ const S=window.speechSynthesis;if(S&&kind!=='idle'&&!S.speaking&&dist(viewer,m.pos)<9){const u=new SpeechSynthesisUtterance(LINES[kind][i]);u.rate=1.25;u.pitch=.4+Math.random()*1.2;S.speak(u)}}
+
+// ---------- NPCs ----------
+const inCity=z=>z<-18;
+function npcSpawn(city){const at=city?[(Math.random()<.5?-1:1)*(1+Math.random()*4),0,-23-Math.random()*19]:[(Math.random()<.5?-1:1)*(3+Math.random()*4),0,1+Math.random()*7];
+ const q=axisQ(0,1,0,Math.random()*6.28),id=nextId++;
+ return makePiece({id,npc:city?'city':'sand',fur:FUR[id%FUR.length],whole:true,pos:add(at,[0,.45,0]),q,q0:q,parts:monkeyParts(FUR[id%FUR.length]),yaw:0,goal:null,goalT:0,scared:0,ko:0})}
+const hasHand=(m,k)=>m.parts.some(p=>p.g==='arm'&&!p.off&&p.c[0]*k>0)&&passes(m,ARM[k<0?'L':'R'].H,k<0?'armL':'armR');
+const handsLeft=m=>(hasHand(m,-1)?1:0)+(hasHand(m,1)?1:0);
+function npcThink(m,dt){const arms=handsLeft(m);
+ if(m.dead){if(!m.held&&m.whole&&!m.noHead&&!m.clips.length&&arms&&(m.ko-=dt)<=0){m.dead=false;m.hp=100;m.vel=[0,2.2,0]}return}
+ if(m.held||!m.whole||m.flinch>0)return;
+ if(!arms){if(Math.random()<dt*.25)say(m,'cut');return}
+ m.scared-=dt;m.goalT-=dt;const city=m.npc==='city';
+ if(!m.goal||m.goalT<0||Math.hypot(m.goal[0]-m.pos[0],m.goal[2]-m.pos[2])<.4){m.goalT=4+Math.random()*5;
+  m.goal=city?[(Math.random()-.5)*11,0,-22-Math.random()*22]:[(Math.random()-.5)*14,0,(Math.random()-.3)*9]}
+ let dx=m.goal[0]-m.pos[0],dz=m.goal[2]-m.pos[2];if(m.scared>0){dx=m.pos[0]-viewer[0];dz=m.pos[2]-viewer[2]}
+ const l=Math.hypot(dx,dz)||1,sp=(m.scared>0?1.7:.55)*(arms<2?.45:1);m.yaw=Math.atan2(dx,dz);
+ m.vel[0]=dx/l*sp;m.vel[2]=dz/l*sp;if(Math.abs(m.vel[1])<.01)m.vel[1]=.7;      // legless hop
+ if(Math.random()<dt*.06&&dist(viewer,m.pos)<7)say(m,'idle')}
+
+// ---------- sound ----------
+let AC;
+function sfx(freq,dur,vol){if(!AC)return;const n=AC.sampleRate*dur|0,b=AC.createBuffer(1,n,AC.sampleRate),d=b.getChannelData(0);
+ for(let i=0;i<n;i++)d[i]=(Math.random()*2-1)*(1-i/n)**2;const s=AC.createBufferSource(),f=AC.createBiquadFilter(),g=AC.createGain();
+ s.buffer=b;f.frequency.value=freq;g.gain.value=vol;s.connect(f);f.connect(g);g.connect(AC.destination);s.start()}
+addEventListener('pointerdown',()=>AC=AC||new AudioContext());
+
+// ---------- world ----------
+const solids=[]; // {min,max,col}
+function solid(c,s,col){solids.push({min:sub(c,mul(s,.5)),max:add(c,mul(s,.5)),c,s,col})}
+const deco=[];
+const CLEAN=[[1.6,-.5],[1.6,-21.4]];
+function buildWorld(){solids.length=0;deco.length=0;const BRICK=[.45,.35,.25],CONC=[.4,.4,.43];
+ for(const[x,z]of CLEAN)solid([x,.44,z],[.16,.88,.16],[.25,.25,.28]);
+ solid([0,-1,0],[24,2,24],[.25,.42,.2]);
+ for(const k of[-1,1])solid([12.5*k,2,0],[1,6,26],BRICK);solid([0,2,12.5],[26,6,1],BRICK);
+ // back wall with the tunnel mouth
+ for(const k of[-1,1])solid([7.3*k,2,-12.5],[11.4,6,1],BRICK);solid([0,4,-12.5],[3.2,2,1],BRICK);
+ [[-4,.3,-5,1.6,.6,1.6],[-5.6,.7,-6,1.4,1.4,1.4],[5,1.2,-5,1,2.4,1],[6,.25,3,3,.5,2],[-6,1.6,4,3,.3,3],[-6.5,.9,-9,5,1.8,.6]]
+ .forEach(a=>solid(a.slice(0,3),a.slice(3),[.55,.4,.25]));
+ // tunnel
+ solid([0,-1,-16],[3.4,2,8.4],[.2,.2,.22]);for(const k of[-1,1])solid([2.1*k,1.5,-16.5],[1,3,7],CONC);solid([0,3.3,-16.5],[5.2,.6,7],CONC);
+ for(let z=-13.5;z>-20;z-=1.6)deco.push({c:[0,2.98,z],s:[.9,.04,.18],col:[1,.95,.7]});
+ // city: road, sidewalks, outer walls, buildings you can climb
+ solid([0,-1,-33],[26,2,26.2],[.17,.17,.19]);
+ for(const k of[-1,1]){solid([4.6*k,.04,-33],[2.4,.08,25.6],[.5,.5,.52]);solid([12.5*k,3,-33],[1,8,27],CONC);solid([7.3*k,3,-20],[11.4,8,.8],CONC)}
+ solid([0,3,-46.5],[26,8,1],CONC);
+ for(let z=-21.5;z>-45;z-=2.4)deco.push({c:[0,.004,z],s:[.16,.004,1.1],col:[.95,.8,.2]});
+ const HUES=[[.6,.3,.22],[.3,.38,.52],[.55,.5,.4],[.38,.3,.45],[.28,.46,.4]];
+ let n=0;for(const k of[-1,1])for(const[z,h]of[[-24,3.2],[-29.5,5],[-35,2.4],[-41,4.2]]){const col=HUES[n++%5];solid([8.6*k,h/2,z],[4,h,4],col);
+  for(let y=.9;y<h-.3;y+=1)for(const dz of[-1.2,0,1.2])deco.push({c:[(6.58)*k,y,z+dz],s:[.04,.5,.6],col:(n+y*3+dz*5|0)%3?[.55,.75,.9]:[1,.85,.45]});
+  deco.push({c:[6.58*k,.4,z+(n%2?.6:-.6)],s:[.05,.8,.5],col:[.18,.12,.08]})}
+ for(const k of[-1,1])for(const z of[-23,-32,-41]){solid([3.6*k,1.4,z],[.14,2.8,.14],[.15,.15,.17]);deco.push({c:[3.45*k,2.8,z],s:[.45,.12,.22],col:[1,.95,.65]})}
+ solid([-1.6,.45,-37],[1,.9,2],[.75,.16,.14]);solid([1.7,.45,-28],[1,.9,2],[.95,.72,.08]);
+ for(const[x,z]of[[-1.6,-37],[1.7,-28]]){deco.push({c:[x,1.1,z],s:[.9,.4,1],col:[.5,.7,.85]});for(const a of[-.55,.55])for(const b of[-.7,.7])deco.push({c:[x+a,.2,z+b],s:[.16,.4,.4],col:[.04,.04,.04]})}}
+
+// ---------- monkeys (original model, no legs) ----------
+const FUR=[[.34,.2,.12],[.17,.17,.2],[.5,.33,.16],[.2,.27,.42],[.36,.36,.38]],SKIN=[.56,.44,.38],W=[.93,.9,.84],K=[.035,.025,.025],MEAT=[.55,.02,.05];
+// groups: body, arm, head, jaw (mouth and chin), and red stumps that stay hidden until cut.
+// "soft" parts are melted together into one smooth skin; the rest are crisp details.
+function monkeyParts(f){const P=[],p=(g,c,s,col,rz=0,soft=true)=>P.push({g,c,s,col,rz,soft,fur:col===f,off:g[0]==='_'});
+ const D=f.map(v=>v*.55),PAD=SKIN.map(v=>v*.8);
+ p('body',[0,.42,0],[.26,.42,.21],f);p('body',[0,.3,.1],[.17,.22,.13],PAD);          // torso first (used for cutting)
+ p('head',[0,1,0],[.2,.2,.19],f);                                                      // head third
+ p('body',[0,.6,0],[.29,.2,.19],f);p('body',[0,.76,-.04],[.17,.11,.13],f);p('body',[0,.14,-.01],[.22,.16,.2],f);
+ p('body',[0,.57,.125],[.175,.15,.07],PAD);
+ p('head',[0,1.135,-.04],[.1,.085,.13],f);p('head',[0,1.095,.135],[.165,.05,.075],f);    // crest and brow
+ p('head',[0,.99,.135],[.14,.085,.07],SKIN);for(const k of[-1,1])p('head',[.068*k,1.045,.142],[.064,.05,.052],SKIN);
+ p('jaw',[0,.93,.155],[.135,.09,.095],SKIN);p('jaw',[0,.885,.17],[.1,.05,.075],SKIN);
+ p('jaw',[0,.915,.247],[.075,.008,.01],K,0,false);
+ for(const k of[-1,1]){p('jaw',[.03*k,.975,.244],[.017,.012,.012],K,-.4*k,false);
+  p('head',[.205*k,1.02,-.01],[.05,.065,.03],f);p('head',[.21*k,1.02,.018],[.028,.04,.014],PAD,0,false);
+  p('head',[.068*k,1.048,.192],[.036,.027,.018],K,0,false);p('head',[.068*k,1.047,.205],[.031,.023,.012],W,0,false);p('head',[.066*k,1.046,.216],[.013,.013,.005],[.55,.3,.08],0,false);
+  p('head',[.066*k,1.046,.221],[.007,.007,.003],K,0,false);p('head',[.061*k,1.053,.224],[.003,.003,.002],W,0,false);
+  p('head',[.068*k,1.072,.19],[.047,.016,.03],D,-.22*k,false);
+  // shoulder, upper arm, forearm, hand with fingers and thumb
+  p('arm',[.27*k,.68,0],[.12,.12,.12],f);p('arm',[.36*k,.52,0],[.095,.22,.095],f,.55*k);
+  p('arm',[.45*k,.35,.01],[.075,.085,.075],f);p('arm',[.49*k,.23,.03],[.09,.18,.088],f,.18*k);
+  p('arm',[.53*k,.075,.06],[.095,.065,.09],PAD);
+  for(let n=0;n<4;n++){const x=(.475+n*.04)*k;p('arm',[x,.055,.135],[.022,.03,.05],PAD);p('arm',[x,.028,.172],[.019,.028,.026],PAD)}
+  p('arm',[.43*k,.06,.095],[.028,.028,.055],PAD,.5*k)}
+ p('_mouth',[0,.945,.165],[.1,.07,.035],MEAT,0,false);p('_neck',[0,.815,0],[.13,.045,.12],MEAT,0,false);
+ p('_armL',[-.235,.7,0],[.06,.085,.085],MEAT,.6,false);p('_armR',[.235,.7,0],[.06,.085,.085],MEAT,-.6,false);
+ p('_gut',[0,.32,.235],[.11,.15,.035],[.22,0,.01],0,false);p('_gut',[0,.32,.25],[.07,.1,.03],MEAT,0,false);
+ return P}
+// ---------- smooth skin: blend the soft ellipsoids into one surface (surface nets) ----------
+const groupOf=p=>p.g==='arm'?(p.c[0]<0?'armL':'armR'):p.g;
+function skinMesh(ps,cell,blend){
+ const lo=[9,9,9],hi=[-9,-9,-9];for(const p of ps){const r=Math.max(...p.s)+.04;for(let a=0;a<3;a++){lo[a]=Math.min(lo[a],p.c[a]-r);hi[a]=Math.max(hi[a],p.c[a]+r)}}
+ const sd=(p,x,y,z)=>{const cs=Math.cos(p.rz),sn=Math.sin(p.rz),dx=x-p.c[0],dy=y-p.c[1],qx=cs*dx+sn*dy,qy=cs*dy-sn*dx,qz=z-p.c[2],[a,b,c]=p.s;
+  const k0=Math.hypot(qx/a,qy/b,qz/c),k1=Math.hypot(qx/(a*a),qy/(b*b),qz/(c*c));return k1?k0*(k0-1)/k1:-Math.min(a,b,c)};
+ const f=(x,y,z)=>{let d=9;for(const p of ps){const e=sd(p,x,y,z),h=Math.max(blend-Math.abs(d-e),0)/blend;d=Math.min(d,e)-h*h*blend*.25}return d};
+ const n=[0,1,2].map(a=>Math.ceil((hi[a]-lo[a])/cell)+1),at=(i,j,k)=>i+n[0]*(j+n[1]*k),V=new Float32Array(n[0]*n[1]*n[2]);
+ for(let k=0;k<n[2];k++)for(let j=0;j<n[1];j++)for(let i=0;i<n[0];i++)V[at(i,j,k)]=f(lo[0]+i*cell,lo[1]+j*cell,lo[2]+k*cell);
+ const verts=new Map(),vert=(i,j,k)=>{const key=at(i,j,k);let v=verts.get(key);if(v)return v;
+  const sum=[0,0,0];let c=0;for(let m=0;m<8;m++)for(const bit of[1,2,4]){if(m&bit)continue;const q=m|bit;
+   const A=V[at(i+(m&1),j+(m>>1&1),k+(m>>2&1))],B=V[at(i+(q&1),j+(q>>1&1),k+(q>>2&1))];if((A<0)===(B<0))continue;const t=A/(A-B);
+   for(let a=0;a<3;a++){const x=(m>>a)&1,y=(q>>a)&1;sum[a]+=x+(y-x)*t}c++}
+  const pos=[i,j,k].map((g,a)=>lo[a]+(g+sum[a]/c)*cell),e=.004,[x,y,z]=pos;
+  const nor=norm([f(x+e,y,z)-f(x-e,y,z),f(x,y+e,z)-f(x,y-e,z),f(x,y,z+e)-f(x,y,z-e)]);
+  let w=0,fur=0;const col=[0,0,0];for(const p of ps){const g=Math.exp(-Math.max(sd(p,x,y,z),-.01)/.0035);w+=g;if(p.fur)fur+=g;else for(let a=0;a<3;a++)col[a]+=p.col[a]*g}
+  const bare=w-fur;v={pos,nor,col:[...col.map(c=>bare>0?c/bare:0),fur/w]};verts.set(key,v);return v};
+ const P=[],N=[],C=[];
+ for(let a=0;a<3;a++){const u=(a+1)%3,w=(a+2)%3;
+  for(let k=0;k<n[2]-1;k++)for(let j=0;j<n[1]-1;j++)for(let i=0;i<n[0]-1;i++){const g=[i,j,k];if(!g[u]||!g[w])continue;
+   const h=g.slice();h[a]++;const A=V[at(...g)],B=V[at(...h)];if((A<0)===(B<0))continue;
+   const q=[[1,1],[0,1],[0,0],[1,0]].map(([du,dw])=>{const c=g.slice();c[u]-=du;c[w]-=dw;return vert(...c)});if(A>=0)q.reverse();
+   for(const t of[0,1,2,0,2,3]){P.push(...q[t].pos);N.push(...q[t].nor);C.push(...q[t].col)}}}
+ const m=makeMesh(P,N),b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(C),gl.STATIC_DRAW);
+ gl.enableVertexAttribArray(5);gl.vertexAttribPointer(5,4,gl.FLOAT,false,0,0);return m}
+const SKINS={},FAR={};{const all=monkeyParts(FUR[0]).filter(p=>p.soft&&p.g[0]!=='_');
+ for(const[g,cell,blend]of[['body',.017,.045],['head',.012,.03],['jaw',.01,.025],['armL',.012,.028],['armR',.012,.028]]){SKINS[g]=skinMesh(all.filter(p=>groupOf(p)===g),cell,blend);FAR[g]=skinMesh(all.filter(p=>groupOf(p)===g),cell*2,blend)}}
+function drawMonkey(m,clip){setBruises(m);gl.uniform1f(U.vcol,1);gl.uniform3fv(U.col,m.fur||FUR[0]);gl.uniformMatrix4fv(U.RM,false,I);
+ const on=new Map();for(const p of m.parts)if(p.soft&&!p.off)on.set(groupOf(p),p);
+ const set=dist(viewer,m.pos)>4.5?FAR:SKINS;for(const[g,p]of on){clip(p);const k=g==='armL'?'L':g==='armR'?'R':null;
+  if(k){const A=ARM[k];gl.uniform1f(U.skin2,1);gl.uniform4f(U.bend,...A.axis,dot(A.E,A.axis));gl.uniformMatrix4fv(U.M,false,m.bones['u'+k]||m.root);gl.uniformMatrix4fv(U.M2,false,m.bones['f'+k]||m.root)}
+  else gl.uniformMatrix4fv(U.M,false,g==='head'||g==='jaw'?m.bones.n||m.root:m.root);
+  gl.bindVertexArray(set[g].vao);gl.drawArrays(gl.TRIANGLES,0,set[g].count);gl.uniform1f(U.skin2,0)}
+ gl.uniform1i(U.nb,0);
+ for(const p of m.parts){if(p.soft||p.off)continue;clip(p);
+  if(p.mesh){gl.uniform1f(U.vcol,2);draw(p.mesh,p.M,p.col,p.R);continue}
+  const side=p.g==='head'&&p.col===W&&p.s[0]>.02?Math.sign(p.c[0]):0;
+  if(side){gl.uniform1f(U.vcol,3);gl.uniform2f(U.redv,m.red[side<0?0:1],side);draw(SPH,p.M,p.col);continue}
+  gl.uniform1f(U.vcol,0);let col=p.col;if(p.col!==K&&p.g!=='organ'&&p.c[2]<.19)for(const b of m.bruises){const d=dist(b.r,p.c);if(d<b.rad)col=lerp(col,[.24,.06,.22],b.k*(1-d/b.rad))}
+  draw(SPH,p.M,col,p.R)}
+ gl.uniform1f(U.vcol,0);
+ // black eye: puffy lids closing over it
+ for(const k of[-1,1])if(m.black[k<0?0:1]&&m.parts.some(p=>p.g==='head'&&!p.off)){const B=boneOf(m,'head',[.068*k,1.047,.2]);setPlanes(m,'head');
+  restBall(B,[.068*k,1.068,.205],[.041,.015,.027],[.3,.09,.2]);restBall(B,[.069*k,1.026,.204],[.037,.011,.024],[.38,.11,.2])}}
+const brA=new Float32Array(64),brB=new Float32Array(64);
+function setBruises(m){const L=m.bruises.slice(-16),now=performance.now();L.forEach((b,i)=>{brA.set([...b.r,b.rad],i*4);brB.set([b.k,Math.abs(b.r[1]-1.047)<.07&&b.r[2]>.1?0:.009*b.k*Math.min(1.5,b.rad/.06),Math.min(1,.15+(now-b.t)/14000),0],i*4)});
+ gl.uniform4fv(U.br,brA);gl.uniform4fv(U.bk,brB);gl.uniform1i(U.nb,L.length)}
+function bruise(m,r,rad,k){const o=m.bruises.find(b=>dist(b.r,r)<Math.max(b.rad,rad)*.6);
+ if(o){o.k=Math.min(1,Math.max(o.k,k)+.12);o.rad=Math.min(.12,Math.max(o.rad,rad)+.006);return}
+ m.bruises.push({r:r.slice(),rad,k,t:performance.now()});if(m.bruises.length>16)m.bruises.shift()}
+let monkeys=[],parts=[],splats=[],tracers=[],links=[],nextId=1;
+// a "monkey" is any loose piece: a whole dummy, a half, a head or a mouth
+function makePiece(o){const m=Object.assign({center:[0,.42,0],r:.42,q:NQ,q0:NQ,fall:null,vel:[0,0,0],w:[0,0,0],hp:100,dead:false,held:null,clips:[],flinch:0,cuts:[],holes:[],bruises:[],red:[0,0],black:[false,false],medium:[0,0],headHits:0},o);
+ if(m.fall){m.w=mul(qrot(m.q,m.fall.axis),Math.sign(m.fall.to)*3.5);m.fall=null}
+ monkeys.push(m);pose(m);return m}
+function spawn(at,yaw=0){const ids=[...new Set(monkeys.filter(m=>!m.npc).map(m=>m.id))];
+ if(ids.length>=5){const old=ids[0];for(const m of monkeys)if(m.id===old)m.gone=true;monkeys=monkeys.filter(m=>!m.gone);links=links.filter(l=>!l.a.gone)}
+ const q=axisQ(0,1,0,yaw);return makePiece({id:nextId++,fur:FUR[nextId%FUR.length],whole:true,yaw,pos:add(at,[0,.42,0]),q,q0:q,parts:monkeyParts(FUR[nextId%FUR.length])})}
+const ARC=[[0,0,-1.4],[-1.3,0,-1.9],[1.3,0,-1.9],[-.7,0,-2.9],[.7,0,-2.9]];
+function spawnFive(){for(const m of monkeys)if(!m.npc)m.gone=true;monkeys=monkeys.filter(m=>m.npc);links=[];ropes=[];const z=inCity(viewer[2])?-22:0;ARC.forEach((a,i)=>spawn(add(a,[0,0,z]),-a[0]*.3))}
+// shoulders, elbows and neck: loose points that swing, and the skin follows them
+const ARM={};for(const[k,x]of[['L',-1],['R',1]]){const S=[.27*x,.68,0],E=[.45*x,.35,.01],H=[.53*x,.07,.07];ARM[k]={x,S,E,H,l1:dist(S,E),l2:dist(E,H),axis:norm(sub(E,S))}}
+const NECK={S:[0,.82,0],H:[0,1.12,0]};
+function fromTo(a,b){const c=cross(a,b),w=1+dot(a,b);if(w<1e-4)return[1,0,0,0];const l=Math.hypot(...c,w);return[c[0]/l,c[1]/l,c[2]/l,w/l]}
+function boneKey(g,c){if(g==='head'||g==='jaw'||g==='_mouth')return'n';if(g==='arm'||g==='armL'||g==='armR'){const k=c[0]<0?'L':'R',A=ARM[k];return(dot(sub(c,A.S),A.axis)>A.l1?'f':'u')+k}return null}
+const boneOf=(m,g,c)=>(m.bones&&m.bones[boneKey(g,c)])||m.root;
+const hasBody=m=>m.parts.some(p=>p.g==='body'&&!p.off);
+const rigid=m=>mm(compose(m.pos,m.q,[1,1,1]),compose(mul(m.center,-1),NQ,[1,1,1]));
+function makeBones(m){const out={},J=m.j;if(!J)return out;
+ const bone=(piv,at,restDir,cur)=>mm(compose(at,qmul(fromTo(qrot(m.q,restDir),norm(cur)),m.q),[1,1,1]),compose(mul(piv,-1),NQ,[1,1,1]));
+ for(const k of['L','R']){const a=J[k];if(!a)continue;const A=ARM[k],S=xp(m.root,A.S);out['u'+k]=bone(A.S,S,A.axis,sub(a.e.p,S));out['f'+k]=bone(A.E,a.e.p,norm(sub(A.H,A.E)),sub(a.h.p,a.e.p))}
+ if(J.n&&hasBody(m)){const N=xp(m.root,NECK.S);out.n=bone(NECK.S,N,[0,1,0],sub(J.n.p,N))}
+ return out}
+const point=p=>({p,old:p});
+function joints(m,dt){if(m.organ)return;const root=rigid(m),J=m.j||(m.j={}),body=hasBody(m),live=!m.dead&&body&&m.whole;
+ const move=(q,rest,muscle,r)=>{const v=mul(sub(q.p,q.old),.975);q.old=q.p;q.p=add(add(q.p,v),[0,-9.8*dt*dt,0]);
+  if(muscle){const t=xp(root,rest);q.p=add(q.p,mul(sub(t,q.p),muscle))}};
+ const tie=(a,q,l)=>{const d=sub(q.p,a),n=len(d)||1e-6;q.p=add(a,mul(d,l/n))};
+ const bump=(q,r)=>{const c=pushOut(q.p,r);if(c){q.p=c.p;q.old=add(q.old,mul(sub(c.p,q.old),.4))}
+  if(body&&!m.clips.length){const t=m.parts[0],u=xp(t.inv,q.p),n=len(u);if(n<1.15&&n>.05)q.p=add(q.p,mul(sub(xp(t.M,mul(u,1.15/n)),q.p),.5))}};
+ for(const k of['L','R']){const A=ARM[k];if(!m.parts.some(p=>p.g==='arm'&&!p.off&&p.c[0]*A.x>0)){delete J[k];continue}
+  const S=xp(root,A.S);let a=J[k];if(!a||dist(a.e.p,S)>1)a=J[k]={e:point(xp(root,A.E)),h:point(xp(root,A.H))};
+  move(a.e,A.E,live?.03:0);move(a.h,A.H,live?.016:0);
+  for(let i=0;i<3;i++){tie(S,a.e,A.l1);tie(a.e.p,a.h,A.l2);bump(a.e,.075);bump(a.h,.08)}tie(S,a.e,A.l1);tie(a.e.p,a.h,A.l2)}
+ if(body&&m.parts.some(p=>p.g==='head'&&!p.off)){const N=xp(root,NECK.S);let h=J.n;if(!h||dist(h.p,N)>1)h=J.n=point(xp(root,NECK.H));
+  move(h,NECK.H,m.dead?.015:.13);tie(N,h,.3);
+  const rest=norm(sub(xp(root,NECK.H),N)),cur=norm(sub(h.p,N)),c=dot(rest,cur),max=m.dead?.45:.75;   // necks only bend so far
+  if(c<max){h.p=add(N,mul(norm(add(cur,mul(rest,max-c))),.3))}}else delete J.n}
+function pose(m){m.root=rigid(m);m.bones=makeBones(m);
+ const k=m.beat?1+.18*Math.max(0,Math.sin(performance.now()/1000*m.beat)):1;
+ for(const p of m.parts){p.R=compose(p.c,axisQ(0,0,1,p.rz),mul(p.s,k));p.M=mm(boneOf(m,p.g,p.c),p.R);p.inv=inv(p.M)}}
+const restPt=(p,u)=>add(p.c,rotAround([u[0]*p.s[0],u[1]*p.s[1],u[2]*p.s[2]],[0,0,1],p.rz));
+const hits=(c,g)=>!c.g||c.g.includes(g);
+const passes=(m,pt,g)=>m.clips.every(c=>!hits(c,g)||dot(c.n,pt)>=c.d);
+const clipped=(m,p,u)=>m.clips.length>0&&!passes(m,restPt(p,u),groupOf(p));
+const TRUNK=['body','head','jaw','_mouth','_neck','_gut'];
+// ray vs ellipsoid parts. d need not be unit length; t is in units of d
+function rayMonkey(m,o,d){let best=null;for(const p of m.parts){if(p.off||p.g[0]==='_')continue;const a=xp(p.inv,o),b=xd(p.inv,d);
+ const A=dot(b,b),B=dot(a,b),C=dot(a,a)-1,D=B*B-A*C;if(D<0)continue;const t=(-B-Math.sqrt(D))/A;
+ if(t<0||(best&&t>=best.t))continue;const u=add(a,mul(b,t));if(clipped(m,p,u))continue;
+ best={t,m,p,u,pt:add(o,mul(d,t)),n:surfN(p,u)}}return best}
+function surfN(p,u){const i=p.inv;return norm([i[0]*u[0]+i[1]*u[1]+i[2]*u[2],i[4]*u[0]+i[5]*u[1]+i[6]*u[2],i[8]*u[0]+i[9]*u[1]+i[10]*u[2]])}
+function rayAll(o,d,max){let best=null;for(const m of monkeys){const h=rayMonkey(m,o,d);if(h&&h.t<=max&&(!best||h.t<best.t))best=h}return best}
+
+// ---------- organs, guts, spine ----------
+let ropes=[],gibs=[],pools=[];
+const BONE=[.93,.89,.75],GUT=[.85,.42,.42];
+const ORGANS={heart:[[.065,.08,.055],[.7,.02,.06],[.05,.52,.08]],lungL:[[.065,.13,.07],[.85,.45,.48],[-.11,.55,0]],lungR:[[.065,.13,.07],[.85,.45,.48],[.11,.55,0]],
+ liver:[[.13,.065,.08],[.38,.07,.06],[.07,.37,.06]],stomach:[[.085,.065,.06],[.8,.5,.45],[-.08,.34,.07]],brain:[[.11,.085,.12],[.9,.55,.6],[0,1.08,0]],eye:[[.05,.05,.05],W,[0,1.06,.18]]};
+// organs are shaped meshes with painted colors, not plain balls
+function blob(shape,paint){const P=[],N=[],C=[],S=34,T=24,un=(i,j)=>{const a=i/S*Math.PI*2,b=Math.max(.001,Math.min(Math.PI-.001,j/T*Math.PI));return[Math.sin(b)*Math.cos(a),Math.cos(b),Math.sin(b)*Math.sin(a)]};
+ const vert=(i,j)=>{const u=un(i,j),p=shape(u),a=sub(shape(un(i+.3,j)),shape(un(i-.3,j))),b=sub(shape(un(i,j+.3)),shape(un(i,j-.3)));let n=norm(cross(a,b));if(dot(n,p)<0)n=mul(n,-1);if(!(dot(n,n)>.5))n=u;return[p,n,paint(u)]};
+ for(let j=0;j<T;j++)for(let i=0;i<S;i++){const q=[[i,j],[i+1,j],[i+1,j+1],[i,j],[i+1,j+1],[i,j+1]];for(const[a,b]of q){const[p,n,c]=vert(a,b);P.push(...p);N.push(...n);C.push(...c,0)}}
+ const m=makeMesh(P,N),buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(C),gl.STATIC_DRAW);gl.enableVertexAttribArray(5);gl.vertexAttribPointer(5,4,gl.FLOAT,false,0,0);return m}
+const groove=(v,w)=>Math.exp(-(v*v)/(w*w)),lerp=(a,b,t)=>a.map((x,i)=>x+(b[i]-x)*Math.max(0,Math.min(1,t)));
+const lung=k=>blob(u=>{let r=1-.14*groove(u[1]+u[2]*.55-.12,.07)-.1*groove(u[1]-u[2]*.4+.38,.07);const x=u[0]*(u[0]*k<0?.55:1),t=1-.28*Math.max(0,u[1]);return[x*r*t,u[1]*r,u[2]*r*t]},
+ u=>lerp([.82,.44,.45],[.45,.2,.28],Math.max(groove(u[1]+u[2]*.55-.12,.07),groove(u[1]-u[2]*.4+.38,.07))+(Math.sin(u[0]*17)*Math.sin(u[1]*19)*Math.sin(u[2]*23)>.3?.35:0)));
+const FOLD=u=>Math.sin(10*u[0]+3*Math.sin(8*u[1]))*Math.sin(9*u[2]+3*Math.sin(7*u[0]+2));
+const MESH={
+ heart:blob(u=>{const t=u[1]<0?1+u[1]*.5:1,r=1-.09*groove(u[0]-.35*u[1],.1)*(u[2]>0?1:0)+.05*Math.sin(u[0]*4+u[1]*3);return[u[0]*r*t+(u[1]<0?.28*u[1]*u[1]:0),u[1]*r,u[2]*r*t]},
+   u=>lerp(u[1]>.35?[.62,.07,.09]:[.5,.015,.04],[.9,.68,.32],u[2]>0?groove(u[0]-.35*u[1],.09)+groove(u[1]-.42,.08)*.7:0)),
+ lungL:lung(-1),lungR:lung(1),
+ liver:blob(u=>{const t=.45+.55*(u[0]*.5+.5),r=1-.16*groove(u[0]-.18,.06);return[u[0]*r,u[1]*t*r*(u[1]<0?.65:1),u[2]*r*(.6+.4*t)]},u=>lerp([.36,.055,.05],[.62,.3,.2],groove(u[0]-.18,.06))),
+ stomach:blob(u=>{const t=.7+.3*(1-u[0]*u[0]),r=1+.04*Math.sin(u[0]*14);return[u[0]*r,(u[1]*t+.45*u[0]*u[0]-.2)*r,u[2]*t*r]},u=>lerp([.85,.54,.48],[.66,.28,.3],.5+.5*Math.sin(u[0]*14))),
+ brain:blob(u=>{const r=1+.09*FOLD(u)-.16*groove(u[0],.07)*(u[1]>-.3?1:0);return[u[0]*r,u[1]*r*(u[1]<0?.75:1),u[2]*r]},u=>lerp([.93,.66,.66],[.55,.22,.3],.55-FOLD(u)*1.1+groove(u[0],.07))),
+ eye:blob(u=>u,u=>u[2]>.93?[.02,.01,.01]:u[2]>.78?[.5,.27,.07]:lerp([.92,.88,.83],[.72,.08,.08],-u[2]+(Math.sin(u[0]*21+u[1]*5)*Math.sin(u[1]*17)>.55?.6:0)))};
+function organ(id,kind,at,vel){const[sz,col]=ORGANS[kind];const mk=(c,s,col)=>({g:'organ',c,s,col,rz:0,off:false});
+ const ps=[mk([0,0,0],sz,col)];ps[0].mesh=MESH[kind];
+ const tube=(c,s,col,rz=0)=>ps.push({g:'organ',c,s,col,rz,off:false});
+ if(kind==='heart'){tube([-.012,.082,0],[.017,.042,.017],[.66,.14,.13],.35);tube([.022,.078,-.008],[.013,.036,.013],[.24,.08,.32],-.3);tube([-.038,.11,0],[.03,.013,.013],[.66,.14,.13],.2)}
+ if(kind==='stomach'){tube([-.07,.055,0],[.016,.045,.016],[.78,.45,.42],.5);tube([.095,.012,0],[.04,.018,.018],[.78,.45,.42],-.3)}
+ if(kind==='eye')tube([0,0,-.066],[.012,.012,.035],[.75,.5,.4]);
+ return makePiece({id,organ:true,beat:kind==='heart'?6:0,center:[0,0,0],r:Math.min(...sz),pos:at,vel,parts:ps})}
+function makeRope(type,pts,seg,r){const o={type,seg,r,pts:pts.map(a=>({p:a.p.slice(),old:a.p.slice(),pin:a.pin||null,pull:!!a.pull}))};ropes.push(o);if(ropes.length>14)ropes.shift();return o}
+function spillGuts(m){if(m.gutted)return;m.gutted=true;for(const p of m.parts)if(p.g==='_gut'&&!m.clips.length)p.off=false;
+ const out=xd(m.root,[0,0,1]);
+ for(const k of['heart','lungL','lungR','liver','stomach'])organ(m.id,k,xp(m.root,add(ORGANS[k][2],[0,0,.16])),add(mul(out,.5+Math.random()*.8),[rnd(1),1+Math.random(),rnd(1)]));
+ const pts=[];for(let i=0;i<30;i++){const a=xp(m.root,[Math.sin(i*1.3)*.07,.3+Math.cos(i*1.3)*.07,.2+i*.008]);pts.push({p:a,pin:i===0?{m,rest:[0,.32,.18]}:null})}
+ const g=makeRope('gut',pts,.045,.026);for(const q of g.pts)q.old=sub(q.p,add(mul(out,.012),[rnd(.02),.01,rnd(.02)]));
+ gush(m,[0,.35,.22],60);order('gut')}
+function ripSpine(body,head){const pts=[];for(let i=0;i<13;i++){const rest=[0,.86-i*.058,-.06];
+  pts.push({p:xp(body.root,rest),pin:i===0?{m:head,rest}:{m:body,rest},pull:i>0})}
+ makeRope('spine',pts,.058,.02)}
+function stepRopes(dt){for(const o of ropes){const P=o.pts;
+  for(let i=1;i<P.length;i++){const q=P[i];if(q.pull&&q.pin&&dist(P[0].p,xp(q.pin.m.root,q.pin.rest))>o.seg*i+.04+i*.028){q.pin=null;q.pull=false;q.old=q.p;blood(q.p,[0,1,0],6,2);sfx(300,.12,.7)}}
+  for(const q of P){if(q.pin&&(q.pin.m&&q.pin.m.gone))q.pin=null;
+   const fixed=q.pin&&(q.pin.h?q.pin.h.p:xp(q.pin.m.root,q.pin.rest));
+   if(fixed){q.old=q.p;q.p=fixed.slice()}else{const v=mul(sub(q.p,q.old),.96);q.old=q.p;q.p=add(add(q.p,v),[0,-9.8*dt*dt,0])}}
+  for(let k=0;k<8;k++)for(let i=1;i<P.length;i++){const a=P[i-1],b=P[i],d=sub(b.p,a.p),l=len(d)||1e-6,wa=a.pin?0:1,wb=b.pin?0:1;if(!wa&&!wb)continue;
+   const c=mul(d,(l-o.seg)/l/(wa+wb));if(wa)a.p=add(a.p,c);if(wb)b.p=sub(b.p,c)}
+  for(const q of P){if(q.pin)continue;const c=pushOut(q.p,o.r);if(c){q.p=c.p;q.old=add(q.old,mul(sub(c.p,q.old),.5))}}
+  // ropes and bones drape over torsos instead of passing through them
+  for(const q of P){if(q.pin)continue;for(const m of monkeys){const t=m.parts[0];if(m.organ||m.clips.length||t.off)continue;
+   const u=xp(t.inv,q.p),l=len(u);if(l<1.06&&l>.55){const np=xp(t.M,mul(u,1.06/l));q.old=add(q.old,sub(np,q.p));q.p=np}}}
+  if(Math.random()<dt*9){const q=P[Math.random()*P.length|0];if(!q.pin)blood(q.p,[0,0,0],1,0)}}}
+function tube(a,b,r,col){const d=sub(b,a),l=len(d);if(l<1e-4)return;const z=mul(d,1/l);draw(CYL,compose(add(a,mul(d,.5)),fromTo([0,0,1],z),[r*2,r*2,l*1.15]),col)}
+function drawRopes(){for(const o of ropes){const P=o.pts;for(let i=1;i<P.length;i++){const a=P[i-1].p,b=P[i].p;
+  if(o.type==='gut'){tube(a,b,o.r*.95,GUT);ball(b,[o.r,o.r,o.r],i%3?GUT:[.7,.28,.32],NQ,LOW)}
+  else{rod(a,b,.014,MEAT);ball(b,[.036,.02,.032],BONE,NQ,LOW);const side=norm(cross(sub(b,a),[0,0,1]));box(b,[.011,.011,.011],BONE);
+   rod(add(b,mul(side,-.058)),add(b,mul(side,.058)),.012,BONE)}}}}
+function gib(p,n,speed=3){for(let i=0;i<n;i++)gibs.push({p:p.slice(),v:[rnd(speed),Math.random()*speed,rnd(speed)],s:[.012+Math.random()*.035,.01+Math.random()*.025,.012+Math.random()*.03],c:[.32+Math.random()*.3,.005,.02]});
+ if(gibs.length>160)gibs.splice(0,gibs.length-160)}
+function spurt(m,rest,dir){(m.spurts=m.spurts||[]).push({rest,dir,t:7})}
+function explodeHead(m){if(m.organ||!m.parts.some(p=>p.g==='head'&&!p.off))return;
+ const c=xp(m.root,[0,1.02,0]);
+ for(const p of m.parts)if(p.g==='head'||p.g==='jaw'||p.g==='_mouth')p.off=true;else if(p.g==='_neck'&&!m.noHead)p.off=false;
+ if(!m.noHead)spurt(m,[0,.84,0],[0,1,0]);m.noHead=true;m.whole=false;m.cuts=[];m.holes=m.holes.filter(a=>!a.p.off);
+ for(const r of ropes)for(const q of r.pts)if(q.pin&&q.pin.m===m&&q.pin.rest[1]>.8){q.pin=null;q.pull=false}
+ blood(c,[0,1,0],160,4);gib(c,45,4.5);sfx(250,.7,1);
+ organ(m.id,'brain',c,[rnd(1),2.5,rnd(1)]);for(let i=0;i<2;i++)organ(m.id,'eye',c,[rnd(3),2+Math.random(),rnd(3)])}
+function ripArm(m,side){const g=side<0?'_armL':'_armR';if(m.organ||!m.parts.some(p=>p.g==='arm'&&!p.off&&p.c[0]*side>0))return null;
+ const a=cloneOf(m,p=>!p.off&&p.g==='arm'&&p.c[0]*side>0,{center:[.45*side,.3,.03],r:.08,whole:false,vel:[side*.7,1.2,0],cuts:[],holes:[]});
+ for(const p of m.parts){if(p.g==='arm'&&p.c[0]*side>0)p.off=true;if(p.g===g)p.off=false}
+ m.cuts=m.cuts.filter(c=>!c.pts.some(q=>q.p.off));m.holes=m.holes.filter(q=>!q.p.off);pose(m);
+ spurt(m,[.25*side,.7,0],[side,.4,0]);strands(m,a,[[.27*side,.74,0],[.25*side,.68,.04],[.25*side,.68,-.04]]);gush(m,[.27*side,.7,0],60);gib(xp(m.root,[.27*side,.7,0]),8);order('arm');return a}
+
+// split the head down the middle: two halves joined by strands, brain showing
+function splitHead(m){if(m.organ||!m.parts.some(p=>p.g==='head'&&!p.off))return null;
+ const halves=[-1,1].map(k=>cloneOf(m,p=>!p.off&&(p.g==='head'||p.g==='jaw'||p.g==='_mouth'),{center:[.11*k,1,0],r:.11,whole:false,clips:[...m.clips,{n:[k,0,0],d:0,g:null}],
+  vel:add(mul(xd(m.root,[1,0,0]),.6*k),[0,.8,0]),fall:{axis:[0,0,1],to:-.7*k,a:0}}));
+ for(const p of m.parts){if(p.g==='head'||p.g==='jaw'||p.g==='_mouth')p.off=true;if(p.g==='_neck')p.off=false}
+ m.noHead=true;m.whole=false;m.cuts=m.cuts.filter(c=>!c.pts.some(q=>q.p.off));m.holes=m.holes.filter(q=>!q.p.off);pose(m);
+ const pts=[];for(let i=0;i<10;i++){const a=i/10*Math.PI*2;pts.push([0,1+Math.sin(a)*.17,Math.cos(a)*.15])}
+ strands(halves[0],halves[1],pts);strands(m,halves[0],[[-.04,.82,0],[-.02,.82,.05]]);strands(m,halves[1],[[.04,.82,0],[.02,.82,.05]]);
+ const c=xp(m.root,[0,1.05,.05]);organ(m.id,'brain',c,add(mul(xd(m.root,[0,0,1]),.3),[0,1,0]));
+ blood(c,[0,1,0],130,3);gib(c,25,3);spurt(m,[0,.84,0],[0,1,0]);sfx(300,.6,1);order('split');return halves}
+
+// ---------- lab orders ----------
+const ORDERS=[['mouth','Take off a mouth'],['arm','Remove an arm'],['gut','Spill the guts'],['spine','Pull out a spine'],['half','Slice one apart'],['split','Split a head open']],done=new Set();
+const unlocked=()=>done.size>=3;
+function order(k){if(done.has(k))return;done.add(k);sfx(3000,.4,.6);drawBoard()}
+
+// ---------- cutting apart ----------
+// copy a piece, keeping only the parts "keep" says yes to
+function cloneOf(m,keep,extra){const ps=m.parts.map(p=>Object.assign({},p,{off:!keep(p)}));
+ const map=a=>({p:ps[m.parts.indexOf(a.p)],u:a.u});
+ return makePiece(Object.assign({id:m.id,npc:m.npc,fur:m.fur,parts:ps,pos:xp(m.root,extra.center),q:m.q,q0:m.q,hp:m.hp,dead:true,clips:m.clips,
+  cuts:m.cuts.map(c=>({pts:c.pts.map(map),burn:c.burn})),bruises:m.bruises.map(b=>({...b})),red:m.red.slice(),black:m.black.slice(),medium:m.medium.slice(),holes:m.holes.map(map),j:m.j&&Object.fromEntries(Object.entries(m.j).map(([k,v])=>[k,v.e?{e:{...v.e},h:{...v.h}}:{...v}]))},extra))}
+function strands(a,b,pts){links.push({a,b,s:pts.map(p=>({p,max:.45+Math.random()*1.1}))});if(links.length>12)links.shift()}
+function gush(m,rest,n=70){blood(xp(m.root,rest),[0,1,0],n,2.5);sfx(450,.55,1)}
+function remove(m){m.gone=true;monkeys=monkeys.filter(x=>x!==m);
+ for(const l of links){if(l.a===m)l.a=l.heir||m;if(l.b===m)l.b=l.heir||m}links=links.filter(l=>!l.a.gone&&!l.b.gone)}
+function cutOffMouth(m){const out=xd(m.root,[0,0,1]);
+ const jaw=cloneOf(m,p=>!p.off&&p.g==='jaw',{center:[0,.95,.16],r:.08,vel:add(mul(out,.25),[0,.6,0]),fall:{axis:[1,0,0],to:1.5,a:0},whole:false,cuts:[]});
+ for(const p of m.parts){if(p.g==='jaw')p.off=true;if(p.g==='_mouth')p.off=false}
+ m.noJaw=true;m.cuts=[];pose(m);
+ strands(m,jaw,[[-.07,.93,.18],[-.03,.97,.19],[0,.9,.18],[.04,.96,.19],[.07,.92,.18],[0,.95,.19]]);gush(m,[0,.95,.2]);gib(xp(m.root,[0,.95,.2]),14,2);spurt(m,[0,.93,.19],[0,0,1]);order('mouth')}
+function popHead(m){if(m.organ||m.noHead||!m.parts.some(p=>p.g==='head'&&!p.off))return;
+ const h=cloneOf(m,p=>!p.off&&(p.g==='head'||p.g==='jaw'||p.g==='_mouth'),{center:[0,1,0],r:.19,vel:[rnd(1.5),2.2,rnd(1.5)],whole:false,fall:{axis:[1,0,0],to:-1.3,a:0}});
+ for(const p of m.parts){if(p.g==='head'||p.g==='jaw'||p.g==='_mouth')p.off=true;if(p.g==='_neck')p.off=false}
+ m.noHead=true;m.whole=false;pose(m);strands(m,h,[[-.06,.82,.03],[.06,.82,0],[0,.82,.07],[0,.82,-.06],[-.04,.82,-.04],[.04,.82,.05]]);gush(m,[0,.85,0],90);spurt(m,[0,.84,0],[0,1,0]);gib(xp(m.root,[0,.83,0]),16,2);return h}
+// sample points inside the trunk, used to weigh the two sides of a cut
+const SAMPLES=[];for(const[g,c,r]of[['body',[0,.42,0],[.26,.42,.21]],['body',[0,.6,0],[.29,.2,.19]],['head',[0,1,0],[.2,.2,.19]],['head',[0,1.135,-.04],[.1,.085,.13]],['jaw',[0,.93,.165],[.13,.085,.09]]])
+ for(let x=-.28;x<=.28;x+=.06)for(let y=0;y<=1.24;y+=.055)for(let z=-.21;z<=.27;z+=.06)if(((x-c[0])/r[0])**2+((y-c[1])/r[1])**2+((z-c[2])/r[2])**2<1)SAMPLES.push({g,p:[x,y,z]});
+const mean=a=>mul(a.reduce(add,[0,0,0]),1/a.length);
+const shoulder=p=>[.27*Math.sign(p.c[0]),.68,0];
+// slice a piece along the plane dot(n,rest)=d
+// make room by clearing the oldest loose organs, never by refusing the cut
+function trim(){while(monkeys.length>55){const o=monkeys.find(x=>x.organ&&!x.held);if(!o)break;remove(o)}}
+function slice(m,n,d,hanging){if(m.organ||m.clips.length>=8)return null;trim();
+ const S=SAMPLES.filter(s=>m.parts.some(p=>!p.off&&p.g===s.g)&&passes(m,s.p,s.g));
+ const sides=[-1,1].map(k=>S.filter(s=>(dot(n,s.p)-d)*k>0));if(sides.some(a=>a.length<3))return null;
+ const halves=[-1,1].map((k,i)=>{const dir=mul(n,k),center=mean(sides[i].map(s=>s.p)),axis=cross([0,1,0],dir);
+  const keep=p=>{if(p.off||p.g==='_gut')return false;if(p.g==='arm')return(dot(n,shoulder(p))-d)*k>0;
+   if(p.g==='_armL'||p.g==='_armR')return(dot(n,p.c)-d)*k>0;if(p.g==='_neck'||p.g==='_mouth')return sides[i].some(s=>dist(s.p,p.c)<.12);
+   return sides[i].some(s=>s.g===p.g)};
+  return cloneOf(m,keep,{center,whole:false,clips:[...m.clips,{n:dir,d:d*k,g:TRUNK}],vel:add(mul(xd(m.root,dir),.55),[0,.5,0]),
+   fall:dir[1]<-.7?null:{axis:len(axis)>.3?norm(axis):[1,0,0],to:len(axis)>.3?1.25:-1.3,a:0}})});
+ const has=(i,g)=>sides[i].filter(s=>s.g===g).length>4,through=g=>has(0,g)&&has(1,g);
+ const seam=S.filter(s=>Math.abs(dot(n,s.p)-d)<.035),pts=[];for(let i=0;i<12&&seam.length;i++)pts.push(seam[Math.floor(i*seam.length/12)].p);
+ for(const h of hinges){const child=passes(halves[1],h.r,'body')?halves[1]:halves[0];if(h.a===m)h.a=child;if(h.b===m)h.b=child}
+ if(through('body')){if(!m.gutted)spillGuts(m);for(const h of halves){h.gutted=true;for(const q of h.parts)if(q.g==='_gut')q.off=true}
+  if(!hanging){const c=mean(seam.map(s=>s.p)),sp=[];for(let i=0;i<8;i++){const rest=[c[0],c[1]-i*.05,-.06];sp.push({p:xp(m.root,rest),pin:i<2?{m:halves[1],rest}:null})}makeRope('spine',sp,.05,.02)}}
+ if(through('head')&&!hanging){organ(m.id,'brain',xp(m.root,[0,1.08,.04]),add(mul(xd(m.root,[0,0,1]),.4),[rnd(.6),1.4,0]));if(Math.abs(n[0])>.7)order('split')}
+ for(const r of ropes)for(const q of r.pts)if(q.pin&&q.pin.m===m)q.pin={m:halves[1],rest:q.pin.rest};
+ remove(m);links=links.filter(l=>l.a!==m&&l.b!==m);if(pts.length&&!hanging)strands(halves[0],halves[1],pts);
+ const at=pts.length?mean(pts):[0,.5,0];gush(halves[1],at,130);gib(xp(halves[1].root,at),hanging?10:35);if(!hanging)order('half');return halves}
+// cut through an arm anywhere along its length
+function sliceArm(m,side,n,d){say(m,'cut');const g=side<0?'armL':'armR';if(m.organ||m.clips.length>=8)return null;trim();
+ const S=[.27*side,.68,0],H=[.53*side,.07,.07],axis=norm(sub(H,S));
+ if(Math.abs(dot(n,axis))<.2)return null;
+ if(dot(n,axis)<0){n=mul(n,-1);d=-d}
+ if(dot(n,H)-d<.04||!passes(m,H,g))return null;                       // nothing left beyond the cut
+ const mid=add(S,mul(axis,(d-dot(n,S))/dot(n,axis)));
+ const a=cloneOf(m,p=>!p.off&&p.g==='arm'&&p.c[0]*side>0,{center:mul(add(mid,H),.5),whole:false,vel:[side*.5,.8,0],holes:[],fall:{axis:[0,0,1],to:-side*1.2,a:0},
+  clips:[...m.clips,{n,d,g:[g]}]});
+ a.cuts=[];m.clips=[...m.clips,{n:mul(n,-1),d:-d,g:[g]}];m.cuts=[];pose(m);
+ spurt(m,mid,axis);strands(m,a,[add(mid,[0,0,.04]),add(mid,[0,0,-.04]),add(mid,[.03,0,0]),mid]);gush(m,mid,60);gib(xp(m.root,mid),10);order('arm');return a}
+// does this cut line go far enough to take something off?
+let hinges=[];
+function checkSever(m,line,finished){if(m.organ||m.gone)return false;
+ const pts=line.pts.filter(a=>!a.p.off).map(a=>({g:a.p.g,side:Math.sign(a.p.c[0]),r:restPt(a.p,a.u),n:norm(xd(inv(boneOf(m,a.p.g,a.p.c)),surfN(a.p,a.u)))}));
+ if(pts.length<2)return false;
+ const planeOf=list=>{let a=list[0],b=a,best=0;for(const x of list)for(const y of list){const l=dist(x.r,y.r);if(l>best){best=l;a=x;b=y}}
+  const nn=cross(sub(b.r,a.r),norm(mean(list.map(q=>q.n))));if(len(nn)<1e-4)return null;const n=norm(nn),d=dot(n,mean(list.map(q=>q.r)));
+  // a curve or half circle is not a way through: the whole line has to stay close to one plane
+  const bend=Math.max(...list.map(q=>Math.abs(dot(n,q.r)-d)));return{n,d,len:best,u:norm(sub(b.r,a.r)),straight:bend<Math.max(.06,.16*best)}};
+ const span=(list,u)=>{const v=list.map(q=>dot(q,u));return[Math.min(...v),Math.max(...v)]};
+ const face=pts.filter(q=>(q.g==='head'||q.g==='jaw')&&Math.abs(q.r[0])<.15&&q.r[2]>.08).map(q=>q.r[1]);
+ if(!m.noJaw&&!m.noHead&&!m.clips.length&&face.length>1&&Math.min(...face)<.915&&Math.max(...face)>.972&&Math.max(...face)<1.08){cutOffMouth(m);return true}
+ const arm=pts.filter(q=>q.g==='arm');
+ if(arm.length>2&&arm.length>pts.length/2){const P=planeOf(arm);if(!P||!P.straight)return false;
+  const side=arm[0].side,A=ARM[side<0?'L':'R'],t=dot(sub(mean(arm.map(q=>q.r)),A.S),A.axis),ax=t<A.l1?A.axis:norm(sub(A.H,A.E));
+  if(Math.abs(dot(P.n,ax))<.45)return false;                         // running along the arm, not across it
+  const radius=t<A.l1?.095:t<A.l1+A.l2*.7?.085:.1,across=sub(P.u,mul(ax,dot(P.u,ax))),w=span(arm.map(q=>q.r),norm(across)),cover=(w[1]-w[0])/(2*radius);
+  if(cover>.7)return !!sliceArm(m,side,P.n,P.d);
+  if(finished&&cover>.45){const a=sliceArm(m,side,P.n,P.d);if(a){const at=mean(arm.map(q=>q.r)),far=norm(across),edge=dot(sub(at,mean([A.S,A.H])),far);
+    hinges.push({a:m,b:a,r:add(at,mul(far,edge>0?radius*.8:-radius*.8))});return true}}
+  return false}
+ const body=pts.filter(q=>q.g==='body'||q.g==='head'||q.g==='jaw');if(body.length<2)return false;
+ const P=planeOf(body);if(!P)return false;
+ const headOnly=body.every(q=>q.g!=='body');
+ if(!m.gutted&&!m.clips.length&&!headOnly&&P.len>.2&&Math.min(...body.map(q=>q.r[1]))<.45)spillGuts(m);
+ if(!P.straight||P.len<.16)return false;
+ const S=SAMPLES.filter(q=>m.parts.some(p=>!p.off&&p.g===q.g)&&passes(m,q.p,q.g)&&Math.abs(dot(P.n,q.p)-P.d)<.045).map(q=>q.p);
+ if(S.length<4)return false;
+ const u=norm(sub(P.u,mul(P.n,dot(P.u,P.n)))),all=span(S,u),did=span(body.map(q=>q.r),u),cover=(Math.min(did[1],all[1])-Math.max(did[0],all[0]))/(all[1]-all[0]||1);
+ if(cover>.82)return !!slice(m,P.n,P.d);
+ if(finished&&cover>.5){// still attached on the side the blade never reached
+  const c=mean(S),end=did[0]-all[0]>all[1]-did[1]?all[0]+.04:all[1]-.04,r=add(c,mul(u,end-dot(c,u)));
+  const two=slice(m,P.n,P.d,true);if(!two)return false;
+  const base=two[0].center[1]<two[1].center[1]?0:1;Object.assign(two[base],{base:true,yaw:m.yaw||0,vel:[0,0,0],w:[0,0,0]});
+  two[1-base].vel=[0,0,0];two[1-base].w=[0,0,0];hinges.push({a:two[base],b:two[1-base],r});return true}
+ return false}
+// a point where two pieces are still joined: hold them together there and let gravity swing them
+function stepHinges(dt){hinges=hinges.filter(h=>!h.a.gone&&!h.b.gone&&monkeys.includes(h.a)&&monkeys.includes(h.b));
+ for(const h of hinges){const wa=h.a.held?0:h.b.held?1:h.a.base?.12:.5,wb=1-wa;if(h.a.held&&h.b.held)continue;
+  for(let it=0;it<5;it++){const pa=xp(rigid(h.a),h.r),pb=xp(rigid(h.b),h.r),ra=sub(pa,h.a.pos),rb=sub(pb,h.b.pos),d=sub(pb,pa);
+   const rel=sub(add(h.b.vel,cross(h.b.w,rb)),add(h.a.vel,cross(h.a.w,ra))),I_=.022;
+   for(const[m,r,f]of[[h.a,ra,wa],[h.b,rb,-wb]]){if(!f)continue;m.pos=add(m.pos,mul(d,f*.6));
+    const l=len(rel);if(l<1e-5)continue;const dir=mul(rel,1/l),x=cross(r,dir),j=l*f*.7/(1+dot(x,x)/I_);
+    m.vel=add(m.vel,mul(dir,j));m.w=add(m.w,mul(x,j/I_))}}
+  h.b.w=mul(h.b.w,.96);if(Math.random()<dt*6)blood(xp(rigid(h.a),h.r),[0,0,0],1,0);pose(h.a);pose(h.b)}}
+// cutting through what is left drops the hanging part
+function cutHinge(m,pt){hinges=hinges.filter(h=>{if((h.a!==m&&h.b!==m)||dist(xp(m.root,h.r),pt)>.11)return true;
+ h.a.base=h.a.base&&false;blood(pt,[0,1,0],50,2.5);sfx(450,.5,1);return false})}
+function endCut(st){const c=st.cut;st.cut=null;if(c&&!c.m.gone&&monkeys.includes(c.m))checkSever(c.m,c.line,true)}
+
+// ---------- gore ----------
+const rnd=s=>(Math.random()-.5)*s;
+function blood(p,n,count,speed=2){for(let i=0;i<(count>1?count*3:1);i++){parts.push({p:p.slice(),v:add(mul(n,Math.random()*speed),[rnd(1.2),rnd(1.2),rnd(1.2)]),r:.008+Math.random()*.018})}
+ if(parts.length>1400)parts.splice(0,parts.length-1400)}
+// only guns knock dummies down, so they stay put while you carve
+function hurt(m,dmg,soft){m.hp-=dmg;m.scared=4;if(m.hp<=0&&!m.dead){m.dead=true;m.ko=7;m.w=add(m.w,add(mul(xd(m.root,[1,0,0]),-3.5),[rnd(3),rnd(2),rnd(3)]))}}
+
+// ---------- knife: stab, drag, curve ----------
+const BLADE={knife:.24,machete:.55,chainsaw:.62};
+function newBlade(){return{prev:null,cut:null}}
+// first thing the blade is touching, bodies before loose organs
+function bladeHit(o,d){let best=null,soft=null;for(const m of monkeys){const h=rayMonkey(m,o,d);if(!h||h.t>1)continue;
+  if(m.organ){if(!soft||h.t<soft.t)soft=h}else if(!best||h.t<best.t)best=h}return best||soft}
+function startCut(st,h,q,edge,stab,haptic){const line={pts:[{p:h.p,u:h.u}],t:performance.now()};h.m.cuts.push(line);if(h.m.cuts.length>12)h.m.cuts.shift();
+ if(stab&&!h.m.organ){const back=(h.p.g==='body'||h.p.g==='head')&&dot(h.n,xd(h.m.root,[0,0,1]))<-.3;hurt(h.m,back?45:18,true);if(back){blood(h.pt,h.n,45,3);gush(h.m,h.u&&restPt(h.p,h.u),40);thud(true)}}
+ blood(h.pt,h.n,stab?30:10);sfx(900,.18,edge?.45:.8);haptic(1,edge?40:80);h.m.scared=4;say(h.m,'cut');
+ st.cut={line,m:h.m,cur:h.pt,n:h.n,p:h.p,u:h.u,q0:q,edge,slash:!stab,drip:0}}
+// add a point to the line, then see whether it now goes far enough to take something off
+function extend(st,h,haptic,saw){const c=st.cut,last=c.line.pts[c.line.pts.length-1],moved=dist(xp(last.p.M,last.u),h.pt);
+ c.cur=h.pt;c.n=h.n;c.p=h.p;c.u=h.u;c.was=h.pt;if(moved<=.008)return false;cutHinge(c.m,h.pt);
+ if(moved>.22){endCut(st);return false}
+ if(c.line.pts.length<400)c.line.pts.push({p:h.p,u:h.u});
+ blood(h.pt,h.n,2,1);haptic(.45,25);if((c.drip+=moved)>.06){c.drip=0;sfx(1400,.09,.35)}
+ if(saw){blood(h.pt,h.n,4,4);if(Math.random()<.3)gib(h.pt,1,3);haptic(1,30)}
+ if(checkSever(c.m,c.line)){st.cut=null;haptic(1,200);return true}return false}
+function updateBlade(st,tip,fwd,q,dt,haptic,saw,base){
+ const prev=st.prev;st.prev=tip;if(!prev||dt<=0)return[0,0,0];
+ const d=sub(tip,prev),speed=len(d)/dt,edge=base&&sub(tip,base),moving=speed>(saw?0:.04);
+ let c=st.cut;
+ if(!c){ if(!moving)return[0,0,0];
+  let h=bladeHit(prev,d);const poke=h&&dot(d,h.n)<0;                 // the tip going in
+  if(poke){const into=dot(fwd,h.n)<-.35;startCut(st,h,q,false,into&&speed>.5,haptic);st.cut.resist=into;st.cut.hold=.018;st.cut.head=null;st.cut.acc=[0,0,0];st.cut.n0=h.n;return[0,0,0]}
+  h=edge&&bladeHit(base,edge);if(h)startCut(st,h,q,true,false,haptic);  // the side of the blade going through
+  return[0,0,0]}
+ if(c.m.gone){st.cut=null;return[0,0,0]}
+ pose(c.m);
+ if(c.edge){const h=edge&&rayMonkey(c.m,base,edge);if(!h||h.t>1){endCut(st);return[0,0,0]}
+  extend(st,h,haptic,saw);return[0,0,0]}
+ // twist of the wrist around the blade since the stab; left twist curves left
+ const r=qmul(qconj(c.q0),q);let twist=2*Math.atan2(r[2],r[3]);
+ if(twist>Math.PI)twist-=2*Math.PI;if(twist<-Math.PI)twist+=2*Math.PI;twist=Math.max(-1.5,Math.min(1.5,twist));
+ const lw=xp(c.p.M,c.u);
+ c.cur=add(c.cur,sub(lw,c.was||lw));c.was=lw;        // follow a moving body
+ const depth=dot(sub(c.cur,tip),c.n);
+ let slide=sub(d,mul(c.n,dot(d,c.n)));slide=rotAround(slide,c.n,twist);
+ let next=add(c.cur,slide);
+ if(c.resist){                       // the flesh holds the blade: a little force to start, more to change direction
+  const hand=sub(d,mul(fwd,dot(d,fwd)));c.acc=add(c.acc||[0,0,0],hand);   // sideways to the blade: pushing deeper is not turning
+  if(len(c.acc)>.012){const way=norm(c.acc);c.acc=[0,0,0];if(c.head){const bend=1-dot(way,c.head);if(bend>.12)c.hold=Math.min(.07,(c.hold||0)+.07*Math.min(1,bend*1.6))}c.head=way}
+  if(c.hold>0){c.hold-=len(hand);next=c.cur;haptic(.4,12)}}
+ const h=rayMonkey(c.m,add(next,mul(c.n,.12)),mul(c.n,-1));
+ if(depth<(c.slash?-.03:-.06)||!h||h.t>.3||dist(next,tip)>.45){
+  if(edge&&rayMonkey(c.m,base,edge))c.edge=true;else{blood(c.cur,c.n,10);endCut(st)}return[0,0,0]}
+ if(extend(st,h,haptic,saw))return[0,0,0];
+ // drawn blade sticks to the cut
+ const off=sub(c.cur,tip);return sub(off,mul(c.n,dot(off,c.n)))}
+
+// ---------- guns ----------
+function shoot(o,dir,shotgun){sfx(shotgun?900:2500,shotgun?.35:.2,1);
+ gibs.push({p:add(o,mul(dir,-.18)),v:add(cross(dir,[0,1,0]),[rnd(.5),1.6,rnd(.5)]),s:shotgun?[.011,.011,.024]:[.006,.006,.013],c:shotgun?[.7,.12,.08]:[.8,.6,.2]});
+ const pellets=new Map();
+ for(let i=0;i<(shotgun?9:1);i++){const d=shotgun?norm(add(dir,[rnd(.14),rnd(.14),rnd(.14)])):dir;const h=rayAll(o,d,40);
+  tracers.push({a:o,b:h?h.pt:add(o,mul(d,15)),t:.06});if(!h)continue;
+  h.m.holes.push({p:h.p,u:h.u});if(h.m.holes.length>30)h.m.holes.shift();
+  blood(h.pt,h.n,shotgun?8:25,2.5);blood(h.pt,d,shotgun?5:14,4);gib(h.pt,shotgun?3:4,2.5);
+  if(h.m.organ||h.m.gone)continue;say(h.m,'cut');const headHit=h.p.g==='head'||h.p.g==='jaw';
+  if(headHit){const n=(pellets.get(h.m)||0)+1;pellets.set(h.m,n);if(shotgun?n===3:++h.m.headHits>=3)explodeHead(h.m)}else if(h.p.g==='arm'&&shotgun)ripArm(h.m,Math.sign(h.p.c[0]));
+  else if(h.p.g==='body'&&shotgun&&h.m.hp<60)spillGuts(h.m);
+  hurt(h.m,shotgun?14:34)}}
+
+// ---------- player ----------
+const player={pos:[0,0,0],yaw:0,vel:[0,0,0],hist:[],touching:false};
+const WEAPONS=['hand','knife','machete','pistol','shotgun','laser','chainsaw'];
+// the laser hand is yours alone: it burns a cut wherever the beam moves
+function updateLaser(h,o,dir,dt){const st=h.blade,haptic=h.haptic||(()=>{}),hit=rayAll(o,dir,25),wall=hit?hit.t:8;h.beam=[o,add(o,mul(dir,wall))];
+ if(st.cut&&(!hit||hit.m!==st.cut.m||st.cut.m.gone))endCut(st);if(!hit)return;haptic(.35,20);
+ if(!st.cut){startCut(st,hit,h.q,false,false,haptic);st.cut.line.burn=true}else extend(st,hit,haptic,false);
+ if(Math.random()<dt*14){blood(hit.pt,hit.n,1,1.4);sfx(3200,.05,.18)}
+ if(!hit.m.organ&&Math.random()<dt*5)hurt(hit.m,4,true)}
+const hands={};
+const getHand=k=>hands[k]||(hands[k]={w:k==='left'?0:1,blade:newBlade(),btn:[],p:[0,0,0],q:NQ,local:null,idle:0,anchor:null,n:null,held:null,cool:0,stick:false,off:[0,0,0]});
+function pushOut(p,r){let out=p.slice(),n=null;for(const b of solids){
+ if(out[0]<b.min[0]-r||out[0]>b.max[0]+r||out[2]<b.min[2]-r||out[2]>b.max[2]+r||out[1]<b.min[1]-r||out[1]>b.max[1]+r)continue;
+ const c=[0,1,2].map(i=>Math.max(b.min[i],Math.min(out[i],b.max[i]))),d=sub(out,c),l=len(d);
+ if(l>=r)continue;
+ if(l>1e-6){n=mul(d,1/l);out=add(c,mul(n,r))}
+ else{let best=1e9,ax=0,sg=1;for(let i=0;i<3;i++)for(const[g,v]of[[-1,out[i]-b.min[i]],[1,b.max[i]-out[i]]])if(v<best){best=v;ax=i;sg=g}
+  out[ax]=sg>0?b.max[ax]+r:b.min[ax]-r;n=[0,0,0];n[ax]=sg}}
+ return n?{p:out,n}:null}
+const toWorld=l=>add(player.pos,qrot(axisQ(0,1,0,player.yaw),l));
+// Arm-swing locomotion: a planted hand stays planted, so your body moves instead
+function locomote(active,head,dt){
+ let move=[0,0,0],touch=0;
+ for(const h of active){const p=toWorld(h.local);
+  if(h.anchor&&(dot(sub(p,h.anchor),h.n)>.045||dist(p,h.anchor)>1.6))h.anchor=null;
+  if(h.anchor){move=add(move,sub(h.anchor,p));touch++}
+  else{const c=pushOut(p,.07);if(c){let at=c.p,n=c.n;const from=h.prevLocal&&toWorld(h.prevLocal);
+     if(from&&!pushOut(from,.07)){let lo=from,hi=p;for(let i=0;i<9;i++){const mid=mul(add(lo,hi),.5);if(pushOut(mid,.07))hi=mid;else lo=mid}const e=pushOut(hi,.07);if(e){at=lo;n=e.n}}
+     h.anchor=at;h.n=n;move=add(move,sub(at,p));touch++;if(h.haptic)h.haptic(.25,20)}}
+  h.prevLocal=h.local}
+ const boost=active.length===1?1.4:1.15;
+ if(touch){move=mul(move,1/touch);if(len(move)>.3)move=mul(norm(move),.3);
+  player.pos=add(player.pos,move);player.hist.push(mul(move,1/dt));if(player.hist.length>7)player.hist.shift();player.vel=[0,0,0]}
+ else{if(player.touching&&player.hist.length){let v=mul(player.hist.reduce(add),boost/player.hist.length);
+    if(len(v)>8)v=mul(norm(v),8);if(len(v)<1.1)v=[0,0,0];player.vel=v}
+  player.hist=[];player.vel[1]-=9.8*dt;player.pos=add(player.pos,mul(player.vel,dt))}
+ player.touching=touch>0;
+ // legless torso and head collide with the world
+ for(const[drop,r]of[[.45,.25],[0,.15]]){const w=toWorld([head[0],head[1]-drop,head[2]]),c=pushOut(w,r);if(!c)continue;
+  player.pos=add(player.pos,sub(c.p,w));const into=dot(player.vel,c.n);if(into<0)player.vel=sub(player.vel,mul(c.n,into));
+  if(c.n[1]>.7&&player.vel[1]<=.4){const f=Math.exp(-14*dt);player.vel[0]*=f;player.vel[2]*=f;if(Math.hypot(player.vel[0],player.vel[2])<.6)player.vel[0]=player.vel[2]=0}}
+ if(player.pos[1]<-8)player.pos=[0,1,0]}
+
+function reset(){buildWorld();monkeys=[];parts=[];splats=[];tracers=[];links=[];ropes=[];gibs=[];pools=[];hinges=[];
+ for(const k in hands){const h=hands[k];h.blade=newBlade();h.anchor=h.held=null}
+ player.pos=[0,0,0];player.vel=[0,0,0];player.yaw=0;spawn(ARC[0]);for(let i=0;i<2;i++)npcSpawn(false);for(let i=0;i<5;i++)npcSpawn(true)}
+
+// wipe the mess and bring fresh monkeys, only in the area you are standing in
+function cleanup(city){const here=at=>inCity(at[2])===city;
+ for(const k in hands){const h=hands[k];h.blade=newBlade();h.held=null;h.pull=null}
+ monkeys=monkeys.filter(m=>{if(!here(m.pos))return true;m.gone=true;return false});
+ splats=splats.filter(o=>!here(o.p));pools=pools.filter(o=>!here(o.p));parts=parts.filter(o=>!here(o.p));gibs=gibs.filter(o=>!here(o.p));
+ ropes=ropes.filter(o=>!here(o.pts[0].p));links=links.filter(l=>!l.a.gone&&!l.b.gone);hinges=hinges.filter(h=>!h.a.gone&&!h.b.gone);tracers=[];
+ if(city)for(let i=0;i<5;i++)npcSpawn(true);else{buildWorld();spawn(ARC[0]);for(let i=0;i<2;i++)npcSpawn(false)}
+ sfx(2000,.3,.5)}
+let cleanCd=0;
+function pressClean(h){if(performance.now()<cleanCd)return;for(const[x,z]of CLEAN)if(dist(h.p,[x,.97,z])<.17){cleanCd=performance.now()+2000;cleanup(inCity(z));h.haptic&&h.haptic(1,150)}}
+function useHand(h,dt){const fwd=qrot(h.q,[0,0,-1]),name=WEAPONS[h.w],haptic=h.haptic||(()=>{});
+ h.off=[0,0,0];h.cool-=dt;
+ if(BLADE[name]){h.beam=null;h.off=updateBlade(h.blade,add(h.p,mul(fwd,BLADE[name])),fwd,h.q,dt,haptic,name==='chainsaw',add(h.p,mul(fwd,.04)));if(h.blade.cut)h.bloody=1}
+ else if(name==='laser'&&h.firing)updateLaser(h,add(h.p,mul(fwd,.12)),fwd,dt);
+ else{h.beam=null;endCut(h.blade);h.blade=newBlade()}}
+
+// ---------- grabbing ----------
+const region=a=>a.g==='head'||a.g==='jaw'?'head':a.g==='arm'?(a.c[0]<0?'armL':'armR'):'body';
+function hold(h,m){if(!m)return;drop(h);if(m.held)m.held.held=null;m.held=h;h.held=m;
+ h.spin=[0,0,0];h.grabOff=qrot(qconj(h.q),sub(m.pos,h.p));h.grabQ=qmul(qconj(h.q),m.q);h.lastP=h.p;h.throwV=[0,0,0];h.vh=[]}
+function grab(h,hit){if(!hit)return;const{m,part}=hit;h.region=region(part);h.side=Math.sign(xp(inv(m.root),h.p)[0]);h.start=h.p;
+ const o=m.held;
+ // second hand on a different body region of the same dummy: start pulling him apart
+ if(o&&o!==h&&!m.organ&&(o.region!==h.region||(!m.clips.length&&o.side!==h.side&&!h.region.startsWith('arm')))){h.pull={m,o,d0:dist(h.p,o.p)};return}
+ hold(h,m)}
+function nearest(p){let best=null,bd=.14;for(const m of monkeys)for(const a of m.parts){if(a.off||a.g[0]==='_')continue;
+ const l=xp(a.inv,p),r=len(l),dd=r<1?0:(1-1/r)*dist(p,xp(a.M,[0,0,0]));if(dd<bd){bd=dd;best={m,part:a}}}return best}
+// split region "what" off dummy m; returns the new loose piece
+function tear(m,what){if(what==='head'){const head=popHead(m);if(head){ripSpine(m,head);order('spine')}return head}
+ return ripArm(m,what==='armL'?-1:1)}
+function pulls(){for(const k in hands){const h=hands[k],P=h.pull;
+  if(P){const{m,o}=P;if(m.gone||o.held!==m){h.pull=null;continue}
+   h.haptic&&h.haptic(Math.min(1,Math.max(0,dist(h.p,o.p)-P.d0)*5),20);
+   const same=h.region===o.region;   // same part, opposite sides: it splits open with a slight pull
+   if(dist(h.p,o.p)-P.d0<(same?.07:.13))continue;h.pull=null;
+   if(same){const left=h.side<o.side?h:o,right=left===h?o:h;drop(o);
+    const two=h.region==='head'?splitHead(m):slice(m,[1,0,0],0);
+    if(two){hold(left,two[0]);hold(right,two[1])}left.haptic&&left.haptic(1,200);right.haptic&&right.haptic(1,200);continue}
+   const limbHand=h.region==='body'?o:h,bodyHand=limbHand===h?o:h,what=limbHand.region;if(what==='body')continue;
+   drop(o);const piece=tear(m,what);if(!piece)continue;hold(limbHand,piece);hold(bodyHand,m);limbHand.haptic&&limbHand.haptic(1,200)}
+  else if(h.held&&h.held.whole&&h.region!=='body'&&h.throwV&&len(h.throwV)>2.2&&dist(h.p,h.start)>.3){  // one-hand yank
+   const m=h.held,what=h.region;drop(h);const piece=tear(m,what);if(piece)hold(h,piece)}}}
+function drop(h){h.pull=null;const m=h.held;if(!m)return;m.held=null;h.held=null;m.vel=h.throwV;m.w=h.spin;m.air=len(h.throwV)>1.8?2.5:0}
+
+// ---------- solid bodies ----------
+const BALLS=[];{const b=(g,x,y,z,r)=>BALLS.push({g,c:[x,y,z],r});
+ b('body',0,.16,0,.17);b('body',0,.33,0,.2);b('body',0,.5,0,.22);b('body',-.12,.62,0,.15);b('body',.12,.62,0,.15);b('body',0,.74,0,.13);
+ b('head',0,1.0,0,.18);b('head',0,1.14,-.03,.08);b('jaw',0,.93,.17,.07);
+ for(const[g,k]of[['armL',-1],['armR',1]]){b(g,.29*k,.68,0,.1);b(g,.37*k,.52,0,.085);b(g,.45*k,.35,0,.07);b(g,.49*k,.22,.03,.08);b(g,.53*k,.07,.08,.075)}}
+function ballsOf(m){if(m.organ){const p=m.parts[0];return[{c:[0,0,0],r:(p.s[0]+p.s[1]+p.s[2])/3}]}
+ const on=new Set();for(const p of m.parts)if(!p.off&&p.soft)on.add(groupOf(p));
+ const out=[];for(const b of BALLS){if(!on.has(b.g))continue;let r=b.r,ok=true;for(const c of m.clips)if(hits(c,b.g)){const d=dot(c.n,b.c)-c.d;if(d<-.01){ok=false;break}r=Math.min(r,d+.05)}if(ok)out.push({g:b.g,c:b.c,r})}
+ return out.length?out:[{c:m.center,r:.06}]}
+function collide(){const B=monkeys.map(m=>{const body=hasBody(m),s=ballsOf(m).map(b=>({p:xp(boneOf(m,b.g,b.c),b.c),r:b.r,g:b.g,c:b.c,limb:false}));
+  return{m,s,R:Math.max(...s.map(b=>dist(b.p,m.pos)+b.r))}});
+ const moved=new Set(),shift=(o,v)=>{o.m.pos=add(o.m.pos,v);for(const b of o.s)b.p=add(b.p,v);moved.add(o.m)};
+ for(let i=0;i<B.length;i++)for(let j=i+1;j<B.length;j++){const a=B[i],b=B[j];if((a.m.held&&b.m.held)||hinges.some(h=>(h.a===a.m&&h.b===b.m)||(h.a===b.m&&h.b===a.m))||dist(a.m.pos,b.m.pos)>a.R+b.R)continue;
+  let push=null,deep=0,at,bx,by;for(const x of a.s)for(const y of b.s){const v=sub(x.p,y.p),l=len(v),o=x.r+y.r-l;if(o>deep){deep=o;push=l>1e-5?mul(v,1/l):[1,0,0];at=x.p;bx=x;by=y}}
+  if(!push)continue;const closing=-dot(sub(a.m.vel,b.m.vel),push);if(closing>3.5&&(a.m.air>0||b.m.air>0)){const mid=sub(at,mul(push,bx.r));impact(a.m,bx.g,bx.c,mid,closing);impact(b.m,by.g,by.c,mid,closing)}const wa=a.m.held?0:b.m.held?1:a.m.organ&&!b.m.organ?.9:b.m.organ&&!a.m.organ?.1:.5,d=Math.min(deep,.05);
+  for(const[o,f]of[[a,wa],[b,wa-1]]){if(!f)continue;shift(o,mul(push,d*f));o.m.vel=add(o.m.vel,mul(push,d*f*5));o.m.w=add(o.m.w,mul(cross(sub(at,o.m.pos),push),d*f*14))}}
+ // floor, walls and blocks come last so nothing gets shoved through them
+ for(const o of B){const m=o.m;
+  // damage check: thrown dummies and ones slammed while held
+  const V=m.held?m.held.throwV:m.vel;if((m.held||m.air>0)&&V&&len(V)>3){let worst=null;for(const b of o.s){const c=pushOut(b.p,b.r);if(!c)continue;const sp=-dot(V,c.n);if(sp>3.2&&(!worst||sp>worst.sp))worst={b,sp,at:sub(c.p,mul(c.n,b.r))}}
+   if(worst)impact(m,worst.b.g,worst.b.c,worst.at,worst.sp)}
+  if(m.held)continue;const fix=[0,0,0],hits_=[];
+  for(const b of o.s){if(b.limb)continue;const c=pushOut(b.p,b.r);if(!c)continue;const d=sub(c.p,b.p);for(let a=0;a<3;a++)if(Math.abs(d[a])>Math.abs(fix[a]))fix[a]=d[a];hits_.push({n:c.n,at:sub(b.p,mul(c.n,b.r))})}
+  if(!hits_.length)continue;shift(o,fix);
+  const I_=Math.max(.004,o.s.reduce((t,b)=>t+dot(sub(b.p,m.pos),sub(b.p,m.pos))+.4*b.r*b.r,0)/o.s.length);
+  for(const c of hits_){const r=sub(c.at,m.pos),vel=()=>add(m.vel,cross(m.w,r)),kick=(dir,j)=>{m.vel=add(m.vel,mul(dir,j));m.w=add(m.w,mul(cross(r,dir),j/I_))},
+    mass=dir=>{const x=cross(r,dir);return 1+dot(x,x)/I_};
+   let v=vel();const vn=dot(v,c.n);if(vn>=0)continue;const jn=-vn*(vn<-1.5?1.25:1)/mass(c.n);kick(c.n,jn);
+   v=vel();const t=sub(v,mul(c.n,dot(v,c.n))),sl=len(t);if(sl>1e-4){const d=mul(t,-1/sl);kick(d,Math.min(sl/mass(d),.8*jn))}}
+  m.w=mul(m.w,.965)}
+ for(const m of moved)pose(m)}
+
+// ---------- punching ----------
+function thud(hard){if(!AC)return;sfx(180,.14,1.4);const o=AC.createOscillator(),g=AC.createGain(),t=AC.currentTime;o.type='sawtooth';
+ o.frequency.setValueAtTime(hard?230:170,t);o.frequency.exponentialRampToValueAtTime(70,t+.22);g.gain.setValueAtTime(.12,t);g.gain.exponentialRampToValueAtTime(.001,t+.24);o.connect(g);g.connect(AC.destination);o.start(t);o.stop(t+.25)}
+function punch(hit,vel){const{m,p,u,pt,n}=hit,sp=len(vel),level=sp>3.5?2:sp>1.9?1:0,hard=level===2,head=p.g==='head'||p.g==='jaw',rest=restPt(p,u);
+ bruise(m,rest,[.028,.042,.058][level],[.45,.72,.95][level]);
+ let eye=-1;if(head&&!m.organ)for(const k of[-1,1])if(dist(rest,[.068*k,1.047,.2])<.08)eye=k<0?0:1;
+ if(eye>=0){m.red[eye]=Math.min(.95,m.red[eye]+[.07,.23,.47][level]);if(level===1)m.medium[eye]++;
+  if(hard||m.medium[eye]>=6)m.black[eye]=true;
+  const at=[.068*(eye?1:-1),1.047,.19];if(m.black[eye]){bruise(m,at,.082,1);const o=m.bruises.find(b=>dist(b.r,at)<.05);if(o){o.k=1.15;o.t=Math.min(o.t,performance.now()-7000)}}else if(level)bruise(m,at,.06,.25+.08*m.medium[eye])}
+ m.vel=add(m.vel,add(mul(vel,m.organ?.7:m.dead?.35:.22),[0,m.organ?.4:.15,0]));m.flinch=1;m.w=add(m.w,mul(cross(add(sub(pt,m.pos),[0,m.organ?0:.35,0]),vel),m.organ?6:2.6));
+ const fling=(q,f)=>q.old=sub(q.old,mul(vel,f/72)),J=m.j||{};for(const k of['L','R'])if(J[k]){if(p.g==='arm'&&p.c[0]*ARM[k].x>0){fling(J[k].e,1.8);fling(J[k].h,2.6)}else{fling(J[k].e,1);fling(J[k].h,2.4)}}if(J.n)fling(J.n,head?2.2:1);
+ if(!m.organ){thud(hard);if(hard&&head){const spot=xp(m.root,[0,.92,.26]);blood(spot,norm(add(vel,n)),7,2);gib(spot,2,2)}
+  say(m,'punch');hurt(m,Math.min(40,sp*sp*(head?.9:.6)*(eye>=0?1.5:1)),true)}else sfx(500,.08,.6)}
+// hitting something hard after being thrown or slammed
+function impact(m,g,c,at,sp){if(m.organ||m.hitCd>0||!g)return;m.hitCd=.25;
+ const head=g==='head'||g==='jaw',arm=g.startsWith('arm'),rest=xp(inv(boneOf(m,g,c)),at),over=sp-3;
+ bruise(m,rest,Math.min(.12,.045+over*.015)*(arm?.7:1),Math.min(1,.45+over*.14));
+ thud(sp>5.5);if(sp>5){blood(at,[0,1,0],Math.min(14,over*4)|0,1.6);say(m,'punch')}
+ if(head&&sp>6){const side=rest[0]<0?0:1;if(Math.abs(rest[1]-1.047)<.1&&rest[2]>.05){m.red[side]=Math.min(.95,m.red[side]+over*.1);if(sp>7)m.black[side]=true}}
+ hurt(m,over*(head?13:arm?4:7),true);
+ if(head&&sp>9.5){explodeHead(m)}else if(g==='body'&&sp>10&&!m.clips.length)spillGuts(m)}
+
+// ---------- simulation ----------
+function step(dt){
+ pulls();
+ for(const m of monkeys){const h=m.held;
+  if(m.npc&&!m.organ)npcThink(m,dt);if(m.say&&(m.say.t-=dt)<=0)m.say=null;
+  if(h){const q=qmul(h.q,h.grabQ),d=qmul(q,qconj(m.q)),g=d[3]<0?-2:2;h.spin=[d[0]*g/dt,d[1]*g/dt,d[2]*g/dt];
+   m.pos=add(h.p,qrot(h.q,h.grabOff));m.q=q;(h.vh=h.vh||[]).push(mul(sub(h.p,h.lastP),1/dt));if(h.vh.length>5)h.vh.shift();h.throwV=mul(h.vh.reduce(add,[0,0,0]),1.2/h.vh.length);h.lastP=h.p;m.vel=[0,0,0];m.w=[0,0,0]}
+  else{m.vel[1]-=9.8*dt;m.pos=add(m.pos,mul(m.vel,dt));m.vel[0]*=.995;m.vel[2]*=.995;
+   // living dummies keep themselves upright; knocked out or cut ones are dead weight
+   m.hitCd-=dt;if(m.air>0)m.air-=dt;
+   const armless=m.whole&&!m.organ&&!handsLeft(m);
+   if(armless&&!m.toppled){m.toppled=true;m.w=add(m.w,mul(xd(m.root,[1,0,0]),3.4))}
+   else if(armless&&qrot(m.q,[0,1,0])[1]>.45)m.w=add(m.w,mul(xd(m.root,[1,0,0]),9*dt));
+   if((!m.dead&&m.whole&&!m.organ&&!armless)||m.base){const e=qmul(axisQ(0,1,0,m.yaw||0),qconj(m.q)),g=e[3]<0?-2:2;m.w=add(m.w,mul(sub(mul([e[0],e[1],e[2]],g*85),mul(m.w,6)),dt))}
+   const sp=len(m.w);if(sp>14)m.w=mul(m.w,14/sp);if(sp>1e-4){const q=qmul(axisQ(...norm(m.w),Math.min(sp,14)*dt),m.q),l=Math.hypot(...q);m.q=q.map(v=>v/l)}
+   m.w=mul(m.w,.992)}
+  joints(m,dt);
+  if(m.flinch>0)m.flinch=Math.max(0,m.flinch-dt*4);
+  pose(m);
+  if(m.spurts)m.spurts=m.spurts.filter(o=>{o.t-=dt;const beat=Math.max(0,Math.sin(o.t*8));
+   if(beat>.6&&Math.random()<.7){const d=norm(xd(m.root,o.dir));blood(xp(m.root,o.rest),mul(d,1.5),2,1.2*beat)}
+   if(pools.length<60&&Math.random()<dt*2){const at=xp(m.root,o.rest);pools.push({p:[at[0]+rnd(.2),.004+Math.random()*.004,at[2]+rnd(.2)],r:.03,max:.15+Math.random()*.25})}
+   return o.t>0});
+  if(m.dead&&m.whole&&Math.random()<dt*25)blood(xp(m.root,[0,.9,0]),norm(xd(m.root,[0,1,0])),2,1.5);
+  for(const c of m.cuts)if(Math.random()<dt*2){const a=c.pts[Math.random()*c.pts.length|0];if(!a.p.off&&!clipped(m,a.p,a.u))blood(xp(a.p.M,a.u),[0,0,0],1,0)}}
+ stepHinges(dt);
+ collide();
+ // cheese strands snap when stretched too far
+ for(const l of links)l.s=l.s.filter(s=>dist(xp(l.a.root,s.p),xp(l.b.root,s.p))<s.max);
+ links=links.filter(l=>l.s.length);
+ parts=parts.filter(q=>{q.v[1]-=9.8*dt;q.p=add(q.p,mul(q.v,dt));const c=pushOut(q.p,q.r);if(!c)return true;
+  const r=q.r*(2+Math.random()*3),j=.002+Math.random()*.004;   // stick to floors, walls and blocks
+  splats.push({p:add(c.p,mul(c.n,j-q.r)),s:c.n.map(v=>Math.abs(v)>.7?.002:r)});if(splats.length>900)splats.shift();return false});
+ for(const o of pools)o.r=Math.min(o.max,o.r+dt*.05);
+ gibs.forEach(g=>{if(g.rest)return;g.v[1]-=9.8*dt;g.p=add(g.p,mul(g.v,dt));const c=pushOut(g.p,g.s[1]);
+  if(c){g.p=c.p;const i=dot(g.v,c.n);if(i<0)g.v=mul(sub(g.v,mul(c.n,1.4*i)),.6);if(c.n[1]>.7&&len(g.v)<.3)g.rest=true}});
+ stepRopes(dt);
+ tracers=tracers.filter(t=>(t.t-=dt)>0)}
+
+// ---------- rendering ----------
+function ribbon(pts,n,width,lift,col){const V=[],N=[],side=pts.map((p,i)=>{
+  const d=sub(pts[Math.min(i+1,pts.length-1)],pts[Math.max(i-1,0)]);const taper=(i===0||i===pts.length-1)?.3:1;
+  return mul(norm(cross(n[i],d)),width*taper/2)});
+ for(let i=0;i<pts.length-1;i++){const q=(j,s)=>add(add(pts[j],mul(n[j],lift)),mul(side[j],s));
+  for(const[j,s]of[[i,-1],[i+1,-1],[i+1,1],[i,-1],[i+1,1],[i,1]]){V.push(...q(j,s));N.push(...n[j])}}
+ gl.bindVertexArray(RIB.vao);[V,N].forEach((d,i)=>{gl.bindBuffer(gl.ARRAY_BUFFER,RIB.bufs[i]);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(d),gl.DYNAMIC_DRAW)});
+ RIB.count=V.length/3;draw(RIB,I,col)}
+function prism(outline,t){const P=[],N=[],c=outline.reduce((a,q)=>[a[0]+q[0]/outline.length,a[1]+q[1]/outline.length],[0,0]);
+ for(const x of[t,-t])for(let i=0;i<outline.length;i++){const a=outline[i],b=outline[(i+1)%outline.length],tri=[[x,c[1],c[0]],[0,a[1],a[0]],[0,b[1],b[0]]];
+  let n=norm(cross(sub(tri[1],tri[0]),sub(tri[2],tri[0])));if(n[0]*x<0)n=mul(n,-1);for(const v of tri){P.push(...v);N.push(...n)}}
+ return makeMesh(P,N)}
+function cylGeo(){const P=[],N=[],S=18;for(let i=0;i<S;i++){const a=i/S*Math.PI*2,b=(i+1)/S*Math.PI*2,v=(t,z)=>[Math.cos(t)/2,Math.sin(t)/2,z],n=t=>[Math.cos(t),Math.sin(t),0];
+  for(const[t,z]of[[a,-.5],[b,-.5],[b,.5],[a,-.5],[b,.5],[a,.5]]){P.push(...v(t,z));N.push(...n(t))}
+  for(const z of[-.5,.5]){for(const q of[[0,0,z],v(a,z),v(b,z)]){P.push(...q);N.push(0,0,z*2)}}}
+ return makeMesh(P,N)}
+const CYL=cylGeo();
+const KNIFE=prism([[-.045,.022],[-.11,.024],[-.175,.02],[-.215,.011],[-.242,-.002],[-.222,-.019],[-.18,-.028],[-.11,-.027],[-.045,-.022]],.0055);
+const MACHETE=prism([[-.07,.019],[-.22,.02],[-.36,.028],[-.47,.047],[-.53,.04],[-.555,.012],[-.52,-.024],[-.43,-.037],[-.28,-.029],[-.07,-.019]],.005);
+function drawHand(h){const name=WEAPONS[h.w],kick=h.kick||0,q=qmul(h.q,axisQ(1,0,0,kick*(name==='shotgun'?.45:.28))),o=add(add(h.anchor&&!BLADE[name]?h.anchor:h.p,h.off||[0,0,0]),qrot(h.q,[0,0,kick*.05]));
+ const at=(x,y,z)=>add(o,qrot(q,[x,y,z]));
+ const bx=(x,y,z,w,ht,l,col,tilt=0)=>box(at(x,y,z),[w,ht,l],col,tilt?qmul(q,axisQ(1,0,0,tilt)):q);
+ const cy=(x,y,z,r,l,col)=>draw(CYL,compose(at(x,y,z),q,[r*2,r*2,l]),col);
+ const STEEL=[.68,.71,.76],DARK=[.11,.11,.13],METAL=[.24,.25,.28],WOOD=[.38,.2,.09],gory=h.bloody?[.5,.1,.11]:null;
+ // hand and forearm
+ ball(o,[.042,.04,.055],SKIN,q);for(let i=0;i<3;i++)ball(at(0,.012-i*.018,-.035),[.04,.01,.024],SKIN,q);ball(at(0,-.005,.11),[.038,.038,.09],FUR[0],q);
+ if(name==='knife'){for(const z of[-.03,0,.03])bx(0,0,z,.028,.036,.026,DARK);for(const z of[-.025,.025])cy(0,0,z,.004,.031,STEEL);bx(0,0,-.047,.022,.075,.012,[.55,.48,.22]);cy(0,0,.055,.02,.018,METAL);
+   draw(KNIFE,compose(o,q,[1,1,1]),gory?[.62,.4,.42]:STEEL);bx(0,.004,-.12,.012,.005,.13,METAL);if(gory)bx(0,-.014,-.19,.01,.012,.07,gory)}
+ if(name==='machete'){bx(0,0,.005,.03,.038,.12,WOOD);for(const z of[-.03,.035])cy(0,0,z,.005,.034,[.75,.6,.25]);bx(0,0,-.062,.028,.052,.012,DARK);
+   draw(MACHETE,compose(o,q,[1,1,1]),gory?[.55,.36,.38]:[.6,.63,.68]);if(gory){bx(0,-.02,-.42,.011,.016,.16,gory);bx(0,.01,-.5,.011,.02,.05,gory)}}
+ if(name==='pistol'){bx(0,.052,-.075,.034,.036,.205,METAL);bx(0,.028,-.06,.03,.016,.17,DARK);bx(0,-.012,.008,.031,.095,.046,DARK,.22);bx(0,-.062,.022,.036,.014,.052,METAL,.22);
+   cy(0,.052,-.182,.0095,.016,DARK);bx(0,.075,-.168,.006,.011,.01,DARK);for(const x of[-.009,.009])bx(x,.075,.012,.007,.012,.012,DARK);
+   for(let i=0;i<4;i++)bx(0,.052,.0-i*.01,.0365,.03,.004,DARK);bx(0,.002,-.055,.01,.006,.05,DARK);bx(0,.012,-.078,.01,.024,.006,DARK);bx(0,.012,-.042,.007,.022,.006,STEEL,-.3)}
+ if(name==='shotgun'){const pump=Math.sin(Math.min(1,kick)*Math.PI)*.07;cy(0,.052,-.33,.017,.5,DARK);cy(0,.018,-.29,.014,.4,METAL);cy(0,.018,-.29+pump,.027,.13,WOOD);for(let i=-2;i<=2;i++)cy(0,.018,-.29+pump+i*.022,.029,.006,[.25,.12,.05]);
+   bx(0,.034,-.03,.042,.07,.15,METAL);cy(0,.052,-.585,.02,.018,METAL);bx(0,.076,-.55,.006,.01,.008,[.8,.65,.2]);bx(0,.008,.075,.034,.05,.09,WOOD,.3);bx(0,-.014,.17,.036,.07,.14,WOOD,.14);bx(0,-.025,.245,.04,.09,.018,DARK,.14);
+   bx(0,-.015,-.015,.01,.006,.06,DARK);bx(0,-.005,-.044,.01,.024,.006,DARK);bx(0,-.002,-.012,.007,.02,.006,STEEL,-.3)}
+ if(name==='laser'){cy(0,0,-.03,.042,.1,[.16,.17,.22]);for(const z of[-.065,-.035,-.005])cy(0,0,z,.047,.01,[1,.08,.06]);cy(0,0,-.09,.03,.03,METAL);cy(0,0,-.108,.016,.012,[1,.45,.4]);
+   for(const k of[-1,1])bx(.042*k,0,-.075,.008,.014,.08,STEEL);ball(at(0,.046,-.02),[.012,.012,.012],[1,.2,.15],q)}
+ if(name==='chainsaw'){bx(0,.008,-.045,.12,.12,.19,[.93,.42,.04]);bx(.064,.008,-.045,.012,.09,.13,DARK);for(let i=0;i<4;i++)bx(-.062,.03-i*.022,-.03,.006,.008,.1,DARK);cy(-.03,.074,.0,.022,.02,DARK);
+   bx(0,.125,-.11,.17,.018,.018,DARK);for(const k of[-1,1])bx(.078*k,.085,-.11,.018,.09,.018,DARK);bx(0,.07,.02,.026,.026,.09,DARK);bx(0,.075,-.155,.14,.07,.014,METAL,-.25);
+   bx(0,0,-.37,.014,.09,.46,STEEL);draw(CYL,compose(at(0,0,-.6),qmul(q,axisQ(0,1,0,Math.PI/2)),[.09,.09,.014]),STEEL);bx(0,0,-.37,.016,.012,.42,METAL);
+   const ph=(performance.now()/260)%.05;for(let z=.17;z<.6;z+=.05)for(const k of[-1,1])bx(0,.052*k,-z-ph*k,.02,.018,.022,h.bloody?[.5,.05,.05]:DARK,.5*k);
+   for(let i=0;i<7;i++){const a=-1.4+i*.47+ph*8;bx(0,Math.sin(a)*.05,-.6-Math.cos(a)*.05,.02,.016,.016,DARK)}}
+ if(kick>.75&&(name==='pistol'||name==='shotgun')){const z=name==='pistol'?-.23:-.65;ball(at(0,.052,z),[.035,.035,.075],[1,.75,.15],q,LOW);ball(at(0,.052,z+.02),[.022,.022,.045],[1,1,.8],q,LOW);for(const k of[-1,1])bx(.04*k,.052,z+.02,.05,.008,.012,[1,.6,.1])}
+ if(h.kick>0)h.kick=Math.max(0,h.kick-.09)}
+function rod(a,b,w,col){const d=sub(b,a),z=norm(d),x=cross([0,0,1],z),k=1+z[2];
+ box(add(a,mul(d,.5)),[w,w,len(d)],col,k<1e-4?NQ:norm4([x[0],x[1],x[2],k]))}
+const OPEN=Array(8).fill([0,0,0,1]).flat();
+const planeData=new Float32Array(32);
+function setPlanes(m,g,skip){for(let i=0;i<8;i++){const c=m&&m.clips[i];if(c&&c!==skip&&hits(c,g))planeData.set([...c.n,-c.d],i*4);else planeData.set([0,0,0,1],i*4)}
+ gl.uniform4fv(U.clips,planeData)}
+function tris(V,Nn,col,M=I){gl.bindVertexArray(RIB.vao);[V,Nn].forEach((d,i)=>{gl.bindBuffer(gl.ARRAY_BUFFER,RIB.bufs[i]);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(d),gl.DYNAMIC_DRAW)});RIB.count=V.length/3;draw(RIB,M,col,I)}
+const restBall=(M,at,size,col)=>{const R=compose(at,NQ,size);draw(LOW,mm(M,R),col,R)};
+const LAYERS=[[1.03,[.36,.25,.22]],[.95,[.86,.68,.42]],[.87,[.45,.015,.03]],[.66,[.66,.05,.07]],[.4,[.38,.01,.02]]];
+function torn(m){m.clips.forEach((c,ci)=>{let idx=0;for(const p of m.parts){if(p.off||!p.soft||!hits(c,groupOf(p))||p.s[0]<.07||p.s[1]<.08||p.g==='jaw')continue;
+ // where the plane slices this ellipsoid it makes an ellipse
+ const ln=rotAround(c.n,[0,0,1],-p.rz),sn=[ln[0]*p.s[0],ln[1]*p.s[1],ln[2]*p.s[2]],l=len(sn),h=(c.d-dot(c.n,p.c))/l;if(Math.abs(h)>.93)continue;
+ const a=mul(sn,1/l),e1=norm(cross(a,Math.abs(a[1])<.9?[0,1,0]:[1,0,0])),e2=cross(a,e1),r=Math.sqrt(1-h*h),N=32,out=mul(c.n,-1),B=boneOf(m,p.g,p.c),lift=(idx++)*.0006;
+ const pt=(i,f)=>{const t=i/N*Math.PI*2,j=f*(1+((i%N*37)%11-5)*.006),u=add(mul(a,h),mul(add(mul(e1,Math.cos(t)),mul(e2,Math.sin(t))),r*j));return add(restPt(p,u),mul(out,lift+(1.05-f)*.004))};
+ setPlanes(m,groupOf(p),c);const mid=add(restPt(p,mul(a,h)),mul(out,lift+.006));
+ LAYERS.forEach(([f,col],k)=>{const V=[],Nn=[],next=LAYERS[k+1];for(let i=0;i<N;i++){const q=next?[pt(i,f),pt(i+1,f),pt(i+1,next[0]),pt(i,f),pt(i+1,next[0]),pt(i,next[0])]:[pt(i,f),pt(i+1,f),mid];
+   for(const v of q){V.push(...v);Nn.push(...out)}}tris(V,Nn,col,B)});
+ // hanging scraps around the rim
+ const V=[],Nn=[];for(let i=0;i<N;i+=2){const tip=add(pt(i+.5,1.04),mul(out,.015+((i*7)%5)*.008));for(const v of[pt(i,.96),tip,pt(i+1.4,.96)]){V.push(...v);Nn.push(...out)}}tris(V,Nn,[.5,.02,.04],B);
+ // bone in the middle of the trunk and limbs
+ if(p===m.parts[0]||p.g==='arm'){const at=p.g==='arm'?mid:add(mid,mul(out,.004)),b=p.g==='arm'?.028:.045;
+  const off=p.g==='arm'?[0,0,0]:sub([0,restPt(p,mul(a,h))[1],-.07],restPt(p,mul(a,h)));
+  restBall(B,add(at,off),[b,b,b*.5],[.93,.89,.76]);restBall(B,add(add(at,off),mul(out,b*.35)),[b*.4,b*.4,b*.3],[.5,.04,.05])}}
+  insides(m,c)})}
+// slices through organs, gut loops, ribs and brain, raised a little so they look solid
+function insides(m,c){gl.uniform1f(U.vcol,1.7);const out=mul(c.n,-1),has=g=>hits(c,g)&&m.parts.some(q=>q.g===g&&!q.off);
+ const section=(center,semi,col,g,lift,dome,wavy,scale=1)=>{const sn=[c.n[0]*semi[0],c.n[1]*semi[1],c.n[2]*semi[2]],l=len(sn),h=(c.d-dot(c.n,center))/l;if(Math.abs(h)>.93)return null;
+  const a=mul(sn,1/l),e1=norm(cross(a,Math.abs(a[1])<.9?[0,1,0]:[1,0,0])),e2=cross(a,e1),r=Math.sqrt(1-h*h)*scale,N=22;
+  const pt=i=>{const t=i/N*Math.PI*2,w=r*(1+(wavy?wavy*Math.sin(t*7+i%N):0)),u=add(mul(a,h),mul(add(mul(e1,Math.cos(t)),mul(e2,Math.sin(t))),w));return add([center[0]+u[0]*semi[0],center[1]+u[1]*semi[1],center[2]+u[2]*semi[2]],mul(out,lift))};
+  const mid=add(add(center,mul([a[0]*semi[0],a[1]*semi[1],a[2]*semi[2]],h)),mul(out,lift+dome)),V=[],Nn=[];
+  for(let i=0;i<N;i++){const A=pt(i),B=pt(i+1);V.push(...A,...B,...mid);Nn.push(...norm(add(out,mul(norm(sub(A,mid)),.9))),...norm(add(out,mul(norm(sub(B,mid)),.9))),...out)}
+  setPlanes(m,g,c);tris(V,Nn,col,boneOf(m,g,center));return{mid,pt,N}};
+ if(has('body')){
+  for(const k of[-1,1]){section([.12*k,.57,-.01],[.1,.15,.12],[.8,.4,.43],'body',.008,.012);
+   for(const[dx,dy,dz]of[[0,0,0],[.03,.05,.04],[-.02,-.05,-.04]])section([(.12+dx)*k,.57+dy,dz],[.016,.016,.016],[.3,.03,.08],'body',.022,0);
+   section([.1*k,.3,-.09],[.05,.07,.045],[.45,.08,.06],'body',.012,.01)}
+  if(section([.035,.52,.07],[.075,.09,.065],[.55,.02,.05],'body',.016,.016))for(const k of[-1,1])section([.035+.025*k,.52,.07],[.022,.038,.024],[.22,0,.02],'body',.034,0);
+  section([.09,.37,.05],[.15,.075,.11],[.37,.055,.05],'body',.012,.012);
+  if(section([-.11,.33,.08],[.085,.075,.07],[.82,.5,.46],'body',.018,.012))section([-.11,.33,.08],[.085,.075,.07],[.42,.1,.14],'body',.032,0,0,.55);
+  for(let i=0;i<17;i++){const x=Math.sin(i*2.4)*.13*(i%3?1:.5),y=.11+(i%6)*.034,z=.02+Math.cos(i*1.7)*.085,at=[x,y,z];
+   if(section(at,[.043,.043,.043],[.86,.46,.46],'body',.02+i%3*.002,.014)){section(at,[.043,.043,.043],[.62,.2,.24],'body',.037+i%3*.002,0,0,.55);section(at,[.043,.043,.043],[.3,.08,.04],'body',.04+i%3*.002,0,0,.28)}}
+  const chest=[0,.53,0],size=[.245,.25,.175];for(let i=0;i<14;i++){const t=i/14*Math.PI*2,y=.53+Math.cos(i*1.9)*.05,at=[Math.sin(t)*size[0]*.86,c.n[1]*c.n[1]>.4?(c.d-c.n[0]*Math.sin(t)*.21-c.n[2]*Math.cos(t)*.15)/c.n[1]:y,Math.cos(t)*size[2]*.86];
+   if(at[1]<.38||at[1]>.72)continue;if(section(at,[.017,.017,.017],BONE,'body',.026,.008))section(at,[.017,.017,.017],[.55,.1,.08],'body',.036,0,0,.45)}}
+ if(has('head')){const at=[0,1.06,-.02],semi=[.14,.115,.135];
+  if(section(at,semi,BONE,'head',.009,.004,0,1.1)){section(at,semi,[.55,.08,.1],'head',.015,.003,0,1.01);section(at,semi,[.91,.63,.63],'head',.02,.018,.07,.94);
+   [[.74,.13],[.5,.2],[.26,.25]].forEach(([f,w],i)=>{const o=section(at,semi,[.62,.28,.34],'head',.03+i*.006,.006,w,f);if(o)section(at,semi,[.93,.66,.65],'head',.034+i*.006,.008,w,f-.07)})}}
+ gl.uniform1f(U.vcol,0)}
+const restNormal=(p,u)=>norm(rotAround([u[0]/p.s[0],u[1]/p.s[1],u[2]/p.s[2]],[0,0,1],p.rz));
+function gashesOf(m){const out=[];let n=0;for(let c=m.cuts.length-1;c>=0&&n<16;c--){const all=m.cuts[c].pts.filter(a=>!a.p.off);if(!all.length)continue;
+  const k=Math.min(all.length,7),pts=[];for(let i=0;i<k;i++){const a=all[k<2?0:Math.round(i*(all.length-1)/(k-1))];pts.push({a,r:restPt(a.p,a.u),n:restNormal(a.p,a.u)})}
+  let L=0;for(let i=1;i<k;i++)L+=dist(pts[i].r,pts[i-1].r);const open=Math.min(1,(performance.now()-(m.cuts[c].t||0))/250);
+  const w=(.009+Math.min(.022,L*.075))*(.4+.6*open);pts.forEach((q,i)=>q.w=k<3?w:w*(i===0||i===k-1?.35:1));
+  if(k===1){const t=norm(cross(pts[0].n,[0,0,1]));pts.push({...pts[0],r:add(pts[0].r,mul(t,.02))});pts[0].r=sub(pts[0].r,mul(t,.02))}
+  n+=pts.length-1;pts.burn=m.cuts[c].burn;out.push(pts)}return out}
+const gA=new Float32Array(64),gB=new Float32Array(64),gN=new Float32Array(64);
+function setGashes(G){let n=0;for(const pts of G)for(let i=1;i<pts.length&&n<16;i++){const a=pts[i-1],b=pts[i];if(dist(a.r,b.r)>.22)continue;
+  gA.set([...a.r,a.w],n*4);gB.set([...b.r,b.w],n*4);gN.set([...norm(add(a.n,b.n)),0],n*4);n++}
+ gl.uniform4fv(U.ga,gA);gl.uniform4fv(U.gb,gB);gl.uniform4fv(U.gn,gN);gl.uniform1i(U.ng,n)}
+function drawGashes(m,G){for(const pts of G){
+  const ring=pts.map((q,i)=>{const t=sub(pts[Math.min(i+1,pts.length-1)].r,pts[Math.max(i-1,0)].r),side=norm(cross(t,q.n)),deep=.014+q.w*1.7;
+   return[-1,1].map(k=>[add(add(q.r,mul(side,q.w*1.12*k)),mul(q.n,.008)),add(add(q.r,mul(side,q.w*.82*k)),mul(q.n,-.002)),add(add(q.r,mul(side,q.w*.55*k)),mul(q.n,-deep*.55)),add(q.r,mul(q.n,-deep))])});
+  for(let i=1;i<pts.length;i++){if(dist(pts[i].r,pts[i-1].r)>.22)continue;const a=pts[i-1].a,M=boneOf(m,a.p.g,a.p.c);setPlanes(m,groupOf(a.p));
+   (pts.burn?[[.1,.05,.04],[.75,.16,.02],[.3,.01,.01]]:[[.86,.68,.42],[.62,.04,.06],[.3,0,.01]]).forEach((col,layer)=>{const V=[],N=[];for(const k of[0,1]){const A=ring[i-1][k],B=ring[i][k],nn=pts[i].n;
+     for(const v of[A[layer],B[layer],B[layer+1],A[layer],B[layer+1],A[layer+1]]){V.push(...v);N.push(...nn)}}tris(V,N,col,M)})}}
+ gl.uniform4fv(U.clips,OPEN)}
+function render(VP){gl.uniform1i(U.ng,0);gl.uniformMatrix4fv(U.VP,false,VP);gl.uniform4fv(U.clips,OPEN);
+ for(const s of solids)box(s.c,s.s,s.col);for(const s of deco)box(s.c,s.s,s.col);
+ for(const m of monkeys){if(dist(viewer,m.pos)>17)continue;const G=gashesOf(m);setGashes(G);gl.uniform1f(U.flesh,1);drawMonkey(m,p=>setPlanes(m,groupOf(p)));gl.uniform1f(U.flesh,0);gl.uniform1i(U.ng,0);drawGashes(m,G);
+  if(m.clips.length)torn(m);
+  gl.uniform4fv(U.clips,OPEN);
+  for(const a of m.holes)if(!a.p.off&&!clipped(m,a.p,a.u)){ball(xp(a.p.M,a.u),[.02,.02,.02],[.3,0,0],NQ,LOW)}
+  if(m.hp<100&&m.whole&&!m.dead){const at=add(xp(m.root,[0,1.34,0]),[0,0,0]),w=.3*Math.max(0,m.hp)/100;box(at,[.31,.03,.01],[.08,.08,.08]);box(add(at,[(w-.3)/2,0,.007]),[w,.022,.01],[.2,.9,.2])}}
+ gl.uniform4fv(U.clips,OPEN);
+ for(const l of links)for(const s of l.s){const a=xp(l.a.root,s.p),b=xp(l.b.root,s.p),d=dist(a,b);if(d<.02)continue;
+  const w=.004+.022*(1-d/s.max);let q=a;for(let i=1;i<=7;i++){const t=i/7,n=add(add(a,mul(sub(b,a),t)),[0,-Math.sin(t*Math.PI)*d*.18,0]);rod(q,n,w,[.62,.03,.07]);q=n}}
+ const many=[];for(const o of splats)many.push(...o.p,...o.s,.45,0,.01);
+ for(const o of pools)many.push(...o.p,o.r,.002,o.r,.33,0,.01);
+ for(const q of parts)many.push(...q.p,q.r,q.r,q.r,.72,.01,.02);
+ for(const g of gibs)many.push(...g.p,...g.s,...g.c);
+ for(const m of monkeys)if(!m.organ&&m.pos[1]<1.3){const r=m.r*.8;many.push(m.pos[0],.001,m.pos[2],r,.001,r*.8,...(inCity(m.pos[2])?[.09,.09,.1]:[.13,.22,.11]))}
+ drawMany(many);drawRopes();
+ for(const t of tracers)rod(t.a,t.b,.006,[1,.85,.3]);
+ for(const k in hands){const h=hands[k];if(!h.live)continue;if(h.beam&&WEAPONS[h.w]==='laser'){rod(h.beam[0],h.beam[1],.011,[1,.06,.04]);rod(h.beam[0],h.beam[1],.0045,[1,.85,.8]);ball(h.beam[1],[.018,.018,.018],[1,.7,.3],NQ,LOW)}drawHand(h)}
+ for(const[x,z]of CLEAN){ball([x,.93,z],[.1,.055,.1],[.9,.08,.05]);gl.uniform1f(U.useTex,1);gl.bindTexture(gl.TEXTURE_2D,cleanSign);draw(QUAD,compose([x,1.14,z],axisQ(0,1,0,Math.atan2(viewer[0]-x,viewer[2]-z)),[.42,.105,1]),[1,1,1]);gl.uniform1f(U.useTex,0)}
+ gl.uniform1f(U.useTex,1);gl.uniform4fv(U.clips,OPEN);
+ gl.bindTexture(gl.TEXTURE_2D,citySign);draw(QUAD,compose([0,3.45,-11.95],NQ,[2.6,.65,1]),[1,1,1]);
+ gl.bindTexture(gl.TEXTURE_2D,boxSign);draw(QUAD,compose([0,3.45,-20.45],axisQ(0,1,0,Math.PI),[2.6,.65,1]),[1,1,1]);
+ for(const m of monkeys)if(m.say&&!m.organ&&dist(viewer,m.pos)<12){const at=add(xp(m.root,[0,m.noHead?.95:1.42,0]),[0,.08,0]);
+  gl.bindTexture(gl.TEXTURE_2D,bubbles[m.say.kind][m.say.i]);draw(QUAD,compose(at,axisQ(0,1,0,Math.atan2(viewer[0]-at[0],viewer[2]-at[2])),[.85,.21,1]),[1,1,1])}
+ gl.uniform1f(U.useTex,0);
+ gl.uniform1f(U.useTex,1);gl.bindTexture(gl.TEXTURE_2D,signTex);draw(QUAD,compose([-2.6,1.4,-3],axisQ(0,1,0,.6),[2,1,1]),[1,1,1]);
+ gl.bindTexture(gl.TEXTURE_2D,boardTex);draw(QUAD,compose([2.4,1.2,-3],axisQ(0,1,0,-.6),[1.3,1.3,1]),[1,1,1]);gl.uniform1f(U.useTex,0)}
+const norm4=q=>{const l=Math.hypot(...q);return q.map(v=>v/l)};
+const clear=()=>{gl.enable(gl.DEPTH_TEST);gl.clearColor(.45,.65,.9,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT)};
+
+// ---------- VR ----------
+let session=null,space=null,last=0;
+const vrBtn=document.getElementById('vr');
+const noVR=why=>{vrBtn.textContent=why;vrBtn.disabled=true};
+if(!navigator.xr)noVR('No VR here (preview only)');
+else navigator.xr.isSessionSupported('immersive-vr').then(ok=>ok||noVR('No VR here (preview only)')).catch(()=>noVR('VR blocked on this page'));
+vrBtn.onclick=async()=>{try{AC=AC||new AudioContext();
+ session=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local-floor']});
+ await gl.makeXRCompatible();session.updateRenderState({baseLayer:new XRWebGLLayer(session,gl)});
+ space=await session.requestReferenceSpace('local-floor');reset();for(const k in hands)delete hands[k];last=0;
+ session.onend=()=>{session=null;for(const k in hands)delete hands[k];requestAnimationFrame(flat)};
+ session.requestAnimationFrame(xrFrame)}catch(e){noVR('VR failed: '+e.message)}};
+function xrFrame(time,frame){session.requestAnimationFrame(xrFrame);
+ const dt=last?Math.min((time-last)/1000,.033):.014;last=time;
+ const pose_=frame.getViewerPose(space);if(!pose_)return;
+ const hp=pose_.transform.position,head=[hp.x,hp.y,hp.z];
+ for(const k in hands)hands[k].live=false;
+ const active=[],fresh=[];
+ for(const src of session.inputSources){if(!src.gripSpace)continue;
+  const g=frame.getPose(src.gripSpace,space),r=frame.getPose(src.targetRaySpace,space);if(!g||!r)continue;
+  const h=getHand(src.handedness),gp=g.transform.position,ro=r.transform.orientation,gp_=src.gamepad;
+  const local=[gp.x,gp.y,gp.z];h.live=true;
+  // a controller left lying still is ignored, so one-handed play works
+  if(!h.ref||dist(h.ref,local)>.004){h.ref=local;h.idle=0}else h.idle+=dt;
+  h.local=local;
+  h.haptic=(s,ms)=>{const a=gp_&&gp_.hapticActuators&&gp_.hapticActuators[0];if(a)a.pulse(s,ms)};
+  if(h.idle<4)active.push(h);else h.anchor=null;
+  fresh.push([h,[ro.x,ro.y,ro.z,ro.w],gp_])}
+ locomote(active,head,dt);
+ for(const[h,q,pad]of fresh){h.p=toWorld(h.local);h.q=qmul(axisQ(0,1,0,player.yaw),q);
+  if(!pad)continue;const down=i=>!!(pad.buttons[i]&&pad.buttons[i].pressed),hit=i=>down(i)&&!h.btn[i];
+  const fwd=qrot(h.q,[0,0,-1]),name=WEAPONS[h.w];
+  if(hit(4)){h.w=(h.w+1)%(unlocked()?7:6);h.blade=newBlade();drop(h)}
+  if(hit(5))spawn(add(toWorld([head[0],0,head[2]]),add(mul(norm([fwd[0],0,fwd[2]]),1.3),[0,.3,0])),Math.atan2(-fwd[0],-fwd[2]));
+  if(down(0)&&h.cool<=0&&(name==='pistol'||name==='shotgun')&&!h.btn[0]){shoot(add(h.p,qrot(h.q,[0,.045,-.2])),fwd,name==='shotgun');h.cool=name==='shotgun'?.7:.18;h.kick=1;h.haptic(1,60)}
+  if(hit(1)&&name==='hand')grab(h,nearest(h.p));
+  if(!down(1))drop(h);
+  const x=pad.axes[2]||0,y=pad.axes[3]||0;
+  if(!h.stick&&Math.abs(x)>.7){const before=toWorld(head);player.yaw-=Math.sign(x)*Math.PI/6;
+   player.pos=add(player.pos,sub(before,toWorld(head)));for(const k in hands){hands[k].anchor=null;hands[k].blade=newBlade()}h.stick=true}
+  else if(!h.stick&&y<-.7){const c=add(h.p,mul(fwd,1.2));solid([c[0],Math.max(.25,c[1]),c[2]],[.5,.5,.5],[.7,.5,.2]);h.stick=true}
+  else if(!h.stick&&y>.7){reset();h.stick=true}
+  if(Math.abs(x)<.3&&Math.abs(y)<.3)h.stick=false;
+  h.btn=pad.buttons.map(b=>b.pressed);
+  h.cool2=(h.cool2||0)-dt;
+  if(WEAPONS[h.w]==='hand'&&!h.held&&!h.pull&&h.last&&h.cool2<=0){const v=mul(sub(h.p,h.last),1/dt);
+   if(len(v)>1.3){const hit=rayAll(h.last,add(sub(h.p,h.last),mul(norm(v),.08)),1);if(hit){punch(hit,v);h.haptic(1,70);h.cool2=.25}}}
+  h.last=h.p;
+  h.firing=down(0);pressClean(h);useHand(h,dt)}
+ viewer=toWorld(head);step(dt);
+ const layer=session.renderState.baseLayer;gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);clear();
+ const rig=inv(compose(player.pos,axisQ(0,1,0,player.yaw),[1,1,1]));
+ viewer=toWorld(head);
+ for(const v of pose_.views){const p=layer.getViewport(v);gl.viewport(p.x,p.y,p.width,p.height);
+  render(mm(v.projectionMatrix,mm(v.transform.inverse.matrix,rig)))}}
+
+// ---------- flat preview (mouse / touch) ----------
+const cam={p:[0,1.25,.2],yaw:0,pitch:-.25},mouse={down:false,x:0,y:0,t:1,roll:0};
+const camQ=()=>qmul(axisQ(0,1,0,cam.yaw),axisQ(1,0,0,cam.pitch));
+function ray(x=mouse.x,y=mouse.y){const f=Math.tan(.55),a=cv.clientWidth/cv.clientHeight;
+ return norm(qrot(camQ(),[(x/cv.clientWidth*2-1)*f*a,(1-y/cv.clientHeight*2)*f,-1]))}
+const flatHand=getHand('right');flatHand.w=1;
+const touches={};
+function thumbDown(e){const d=ray(e.clientX,e.clientY),hit=rayAll(cam.p,d,20),key='touch'+e.pointerId,h=getHand(key);
+ Object.assign(h,{w:0,live:true,q:camQ(),p:add(cam.p,mul(d,hit?hit.t:1.5)),throwV:[0,0,0],spin:[0,0,0],held:null,pull:null});
+ touches[e.pointerId]={h,key,t:hit?hit.t:1.5,x:e.clientX,y:e.clientY,hit,t0:performance.now()};try{cv.setPointerCapture(e.pointerId)}catch(_){}
+ if(hit)grab(h,{m:hit.m,part:hit.p})}
+function thumbUp(e){const T=touches[e.pointerId];if(!T)return false;delete touches[e.pointerId];
+ const tap=Math.hypot(e.clientX-T.x,e.clientY-T.y)<8;if(tap)T.h.throwV=[0,0,0];drop(T.h);delete hands[T.key];
+ if(tap&&T.hit&&!T.hit.m.gone)punch(T.hit,mul(ray(e.clientX,e.clientY),performance.now()-T.t0<280?2.6:5));return true}
+cv.onpointerdown=e=>{if(WEAPONS[flatHand.w]==='hand')return thumbDown(e);mouse.x=e.clientX;mouse.y=e.clientY;mouse.down=true;mouse.roll=0;
+ const d=ray(),h=rayAll(cam.p,d,20);mouse.t=h?h.t:1.5;mouse.sx=e.clientX;mouse.sy=e.clientY;const w=WEAPONS[flatHand.w];
+ if(w==='hand'&&h){flatHand.p=h.pt;flatHand.q=camQ();grab(flatHand,{m:h.m,part:h.p})}
+ if(w==='pistol'||w==='shotgun')flatHand.kick=1;
+ if(w==='pistol'||w==='shotgun')shoot(add(cam.p,[.15,-.2,0]),norm(sub(add(cam.p,mul(d,mouse.t)),add(cam.p,[.15,-.2,0]))),w==='shotgun');
+ flatHand.blade=newBlade();flatHand.blade.prev=add(cam.p,mul(d,mouse.t-.08))};
+cv.onpointermove=e=>{const T=touches[e.pointerId];if(T){T.h.p=add(cam.p,mul(ray(e.clientX,e.clientY),T.t));return}mouse.x=e.clientX;mouse.y=e.clientY};
+addEventListener('pointerup',e=>{if(thumbUp(e))return;mouse.down=false;drop(flatHand);endCut(flatHand.blade);flatHand.blade=newBlade()});
+addEventListener('pointercancel',e=>{if(!thumbUp(e)){mouse.down=false;flatHand.blade=newBlade()}});
+cv.onwheel=e=>mouse.roll-=Math.sign(e.deltaY)*.15;
+addEventListener('keydown',e=>{const k=e.key.toLowerCase();
+ if(k>='1'&&k<=(unlocked()?'7':'6')){drop(flatHand);flatHand.w=+k-1;label()}if(k==='q')mouse.roll+=.15;if(k==='e')mouse.roll-=.15;
+ if(k==='b')spawnNext();if(k==='f')spawnFive();if(k==='r')reset();
+ if(k==='arrowleft')cam.yaw+=.1;if(k==='arrowright')cam.yaw-=.1;if(k==='arrowup')cam.pitch+=.1;if(k==='arrowdown')cam.pitch-=.1});
+const spawnNext=()=>spawn(add(ARC[new Set(monkeys.filter(m=>!m.npc).map(m=>m.id)).size%5],[0,0,inCity(viewer[2])?-22:0]));
+const $=id=>document.getElementById(id),label=()=>$('wp').textContent='Weapon: '+WEAPONS[flatHand.w];
+$('map').onclick=()=>{const c=!inCity(cam.p[2]);cam.p=[0,1.25,c?-21.5:.2];viewer=cam.p;$('map').textContent=c?'Go to sandbox':'Go to city'};
+$('wp').onclick=()=>{flatHand.w=(flatHand.w+1)%(unlocked()?7:6);label()};
+$('sp').onclick=spawnNext;$('five').onclick=spawnFive;$('rs').onclick=reset;$('cl').onclick=()=>cleanup(inCity(cam.p[2]));
+$('tl').onclick=()=>mouse.roll+=.3;$('tr').onclick=()=>mouse.roll-=.3;
+const w_=()=>WEAPONS[flatHand.w];
+function flat(time){if(session)return;requestAnimationFrame(flat);
+ const dt=last?Math.min(Math.max((time-last)/1000,.001),.033):.016;last=time;
+ const h=flatHand;h.live=mouse.down||w_()==='pistol'&&h.kick>0;const d=ray(),w=WEAPONS[h.w],L=BLADE[w]||.1;
+ const tip=add(cam.p,mul(d,w==='hand'?mouse.t:mouse.down?mouse.t+.03:mouse.t-.08));
+ h.q=qmul(camQ(),axisQ(0,0,1,mouse.roll));h.p=sub(tip,mul(qrot(h.q,[0,0,-1]),L));h.off=[0,0,0];viewer=cam.p;
+ if(mouse.down&&BLADE[w]){
+  const hit=h.blade.cut?rayMonkey(h.blade.cut.m,cam.p,d):rayAll(cam.p,d,20);if(hit&&(!h.blade.cut||Math.abs(hit.t-mouse.t)<.25))mouse.t=hit.t;
+  h.off=updateBlade(h.blade,add(cam.p,mul(d,mouse.t+.03)),d,h.q,dt,()=>{},w==='chainsaw',add(cam.p,mul(d,mouse.t+.03-L)))}
+ if(w==='laser'&&mouse.down){h.p=add(cam.p,qrot(camQ(),[.2,-.22,-.45]));const to=norm(sub(add(cam.p,mul(d,(rayAll(cam.p,d,20)||{t:3}).t)),h.p));h.q=fromTo([0,0,-1],to);updateLaser(h,add(h.p,mul(to,.12)),to,dt)}
+ else if(w==='laser'){h.beam=null}
+ step(dt);
+ const r=Math.min(devicePixelRatio,2),W_=cv.clientWidth*r|0,H=cv.clientHeight*r|0;
+ if(cv.width!==W_||cv.height!==H){cv.width=W_;cv.height=H}
+ gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,W_,H);clear();
+ const f=1/Math.tan(.55),n=.05,F=100,P=[f*H/W_,0,0,0,0,f,0,0,0,0,(F+n)/(n-F),-1,0,0,2*F*n/(n-F),0];
+ render(mm(P,inv(compose(cam.p,camQ(),[1,1,1]))))}
+drawBoard();reset();requestAnimationFrame(flat);
+</script>
+</body>
+</html>
